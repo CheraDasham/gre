@@ -293,6 +293,11 @@ sudo ./legendary-gre.sh
 
 ## Changelog
 
+**v1.3.1**
+- Reconfiguring a tunnel to a new subnet left the old state live next to the new one: the DNAT to the old peer address stayed first in the chain and kept winning, and the old address stayed on the interface. Reconfigure now rebuilds the link when its addressing, endpoints or role change, and otherwise only clears the port-forward rules it rebuilds anyway.
+- Menu prompts use readline, so arrow keys edit the line instead of typing `^[[D`.
+- When a tunnel's peer does not answer and its subnet is not the one its IP pair derives, Diagnose prints the exact subnet to enter on both servers.
+
 **v1.3.0**
 - **The tunnel subnet is now derived from the pair of public IPs** instead of the local slot number. In v1.2 each server picked the `/30` from its own slot count, so the two ends of a tunnel only agreed when both happened to be in the same slot. A server with two tunnels (for example a relay, or a foreign server that already had tunnels) put the next one in a different slot from the other end, and the two sides came up on different subnets. The README's claim that Iran servers always land in slot 0 was wrong in exactly that case.
 - Reconfiguring an existing tunnel without changing its IPs keeps the subnet it already has, so working v1.2 pairs on `10.10.x.x` are never renumbered by accident.
