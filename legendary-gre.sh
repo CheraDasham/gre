@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# Legendary GRE Tunnel Manager  (v1.3.0)
+# Legendary GRE Tunnel Manager  (v1.3.1)
 # IRAN <-> FOREIGN GRE tunnels with REAL CLIENT IP preservation.
 #
 # Copyright (C) 2026 Legendary
@@ -40,7 +40,7 @@
 #
 set -Eeuo pipefail
 
-VERSION="1.3.0"
+VERSION="1.3.1"
 
 trap 'rc=$?; echo; echo "[!] ERROR (exit $rc) at line $LINENO: $BASH_COMMAND" >&2' ERR
 
@@ -98,7 +98,9 @@ have_cmd() { command -v "$1" >/dev/null 2>&1; }
 # menu ignoring a correct answer.
 read_choice() {
     local prompt="$1" __var="$2" ans
-    if ! read -rp "$prompt" ans; then
+    # -e: readline, so arrow keys and Home/End edit the line instead of
+    # inserting escape codes like ^[[D. Plain read when stdin is no terminal.
+    if ! read -e -rp "$prompt" ans; then
         echo
         echo "No more input - exiting."
         exit 0
@@ -771,9 +773,9 @@ create_tunnel() {
     # Remember what an existing tunnel already uses, so reconfiguring it
     # without changing its endpoints keeps its subnet instead of renumbering a
     # working pair behind the other server's back.
-    local old_local="" old_remote="" old_net=""
+    local old_local="" old_remote="" old_net="" old_side="" old_table=""
     if [ -f "$TUN_DIR/$target.conf" ] && load_tunnel "$target" && [ -n "$TUN_LOCAL_IP" ]; then
-        old_local="$LOCAL_IP"; old_remote="$REMOTE_IP"
+        old_local="$LOCAL_IP"; old_remote="$REMOTE_IP"; old_side="$SIDE"; old_table="$RT_TABLE"
         old_net="$(int_to_ip $(( $(ip_to_int "$TUN_LOCAL_IP") & ~3 )))"
     fi
 
@@ -905,6 +907,25 @@ create_tunnel() {
         else
             echo "Aborted. Remove it yourself with:  ip tunnel del <name>"
             return 0
+        fi
+    fi
+
+    # The up-script only ever adds. Reconfiguring therefore has to clear what
+    # the old config left live first, or it survives next to the new state:
+    # a DNAT to the old peer address stays first in the chain and keeps
+    # winning, and "ip addr replace" adds the new address without removing
+    # the old one. If the addressing, endpoints or role changed, the link is
+    # rebuilt from scratch; otherwise it stays up and only the port-forward
+    # rules are cleared, since those are rebuilt from the database anyway
+    # (and a dropped extra public IP must not leave its DNAT behind).
+    if [ -n "$old_net" ]; then
+        if [ "$old_net" != "$net" ] || [ "$old_local" != "$LOCAL_IP" ] \
+           || [ "$old_remote" != "$REMOTE_IP" ] || [ "$old_side" != "$SIDE" ]; then
+            echo
+            echo "[i] Addressing changed - rebuilding $TUN_NAME from scratch."
+            teardown_tunnel_live "$TUN_NAME" "$old_table"
+        else
+            remove_tagged_rules "${PF_TAG}:${TUN_NAME}:"
         fi
     fi
 
@@ -1078,6 +1099,19 @@ diagnose() {
             echo "         must use the same /30 (here: $TUN_LOCAL_IP <-> $TUN_PEER_IP)"
             echo "       - GRE (IP protocol 47) is blocked by a provider firewall"
             echo "       TCP test instead:  nc -zv $TUN_PEER_IP 22"
+
+            # Tunnels made before v1.3 took their subnet from the local slot,
+            # so the two ends can disagree. Name the value both would derive.
+            local d_iran d_foreign d_net cur_net
+            if [ "$SIDE" = "IRAN" ]; then d_iran="$LOCAL_IP"; d_foreign="$REMOTE_IP"
+            else d_iran="$REMOTE_IP"; d_foreign="$LOCAL_IP"; fi
+            d_net="$(pair_subnet "$d_iran" "$d_foreign")"
+            cur_net="$(int_to_ip $(( $(ip_to_int "$TUN_LOCAL_IP") & ~3 )))"
+            if [ "$cur_net" != "$d_net" ]; then
+                echo "       This tunnel is on $cur_net/30, but for its two IPs both"
+                echo "       servers derive $d_net/30. Run option 1 on BOTH servers"
+                echo "       for this pair and enter $d_net as the subnet."
+            fi
         fi
     done < <(tunnel_names)
 
@@ -1342,6 +1376,21 @@ tools_menu() {
 
 # ----------------------------------------------------------------- remove ---
 
+# Take one tunnel's live state down -- its tagged rules, its policy route and
+# the interface itself -- without touching its saved config or its entries in
+# the port-forward database. Scoped tags keep every other tunnel untouched.
+teardown_tunnel_live() {
+    local tun="$1" tbl="${2:-}"
+    remove_tagged_rules "${SYS_TAG}:${tun}"
+    remove_tagged_rules "${PF_TAG}:${tun}:"
+    if [ -n "$tbl" ]; then
+        del_rules_for_table "$tbl"
+        ip route flush table "$tbl" 2>/dev/null || true
+    fi
+    ip tunnel del "$tun" 2>/dev/null || ip link del "$tun" 2>/dev/null || true
+    return 0
+}
+
 remove_one_tunnel() {
     local tun yn tmp
     pick_tunnel tun "Tunnel to remove" || return 0
@@ -1351,17 +1400,7 @@ remove_one_tunnel() {
     [[ "${yn:-N}" =~ ^[Yy]$ ]] || { echo "Cancelled."; return 0; }
 
     load_tunnel "$tun" || return 0
-
-    # Scoped tags, so the other tunnels on this server are untouched.
-    remove_tagged_rules "${SYS_TAG}:${tun}"
-    remove_tagged_rules "${PF_TAG}:${tun}:"
-
-    if [ -n "${MARK:-}" ] && [ -n "${RT_TABLE:-}" ]; then
-        del_rules_for_table "$RT_TABLE"
-        ip route flush table "$RT_TABLE" 2>/dev/null || true
-    fi
-
-    ip tunnel del "$tun" 2>/dev/null || ip link del "$tun" 2>/dev/null || true
+    teardown_tunnel_live "$tun" "${RT_TABLE:-}"
 
     tmp="$(mktemp)"
     awk -F'|' -v t="$tun" '$1 != t' "$PF_DB" > "$tmp"
