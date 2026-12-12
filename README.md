@@ -76,37 +76,45 @@ Run option **`1) Add / reconfigure a tunnel`** on each server.
 | Server role | `1` | `2` |
 | Iran public IP | *same value on both* | *same value on both* |
 | Foreign public IP | *same value on both* | *same value on both* |
+| Tunnel subnet | Enter (default) | Enter (default) |
 | MTU | `1476` (default) | same |
 
 Both servers get the **same** pair of public IPs — only the *role* differs. The script warns you if the address you picked for this server isn't actually configured on any of its interfaces, which catches the most common typo.
 
-Everything that has to be unique is allocated from the tunnel's slot, so there is nothing to choose and nothing to collide:
+**The tunnel subnet is derived from those two IPs**, so both servers compute the same `/30` on their own and you just press Enter on both. The summary at the end prints it — the two servers must show the same line:
 
-| Slot | Interface | Subnet | Foreign side | Iran side | Mark | Table |
-|---|---|---|---|---|---|---|
-| 0 | `legend0` | `10.10.10.0/30` | `10.10.10.1` | `10.10.10.2` | `0x1` | 100 |
-| 1 | `legend1` | `10.10.11.0/30` | `10.10.11.1` | `10.10.11.2` | `0x2` | 101 |
-| 2 | `legend2` | `10.10.12.0/30` | `10.10.12.1` | `10.10.12.2` | `0x3` | 102 |
+```
+Subnet      : 10.94.82.192/30   (the other server must show the same)
+```
 
-### 2. Several Iran servers into one foreign server
+The foreign side takes the first address of the `/30` and the Iran side the second. The script refuses a subnet that overlaps another tunnel, an interface address or a route already on the server; if that ever happens, pick any free `/30` and type the **same** value on the other server.
 
-Run option `1` once per tunnel on the foreign server, and once on each Iran server:
+The interface name, firewall mark and routing table never leave the server, so those are simply taken from the next free local slot:
 
-| | Foreign server | IRAN-1 | IRAN-2 |
+| Slot | Interface | Mark | Table |
 |---|---|---|---|
-| first run | role `2`, peer = IRAN-1 → `legend0` | role `1`, peer = foreign → `legend0` | |
-| second run | role `2`, peer = IRAN-2 → `legend1` | | role `1`, peer = foreign → `legend0` |
+| 0 | `legend0` | `0x1` | 100 |
+| 1 | `legend1` | `0x2` | 101 |
+| 2 | `legend2` | `0x3` | 102 |
 
-Each Iran server only ever has its own single tunnel, so it always lands in slot 0 — the slots only stack up on the foreign server. Every tunnel there keeps its own routing table, so a reply to an IRAN-2 client can never go back out the IRAN-1 tunnel.
+The two ends of a tunnel are free to sit in different slots.
 
-The same works for a relay: a server can be the Iran side of one tunnel and the foreign side of another at the same time.
+### 2. Several tunnels on one server
+
+Run option `1` once per tunnel, on each server involved. Two common shapes:
+
+**Several Iran servers into one foreign server.** The foreign server runs option `1` once for each Iran server; each Iran server runs it once. Every tunnel on the foreign server keeps its own routing table, so a reply to an IRAN-2 client can never go back out the IRAN-1 tunnel.
+
+**A relay.** A server can be the foreign side of one tunnel and the Iran side of another at the same time — for example, it receives a tunnel from an Iran server *and* forwards its own clients to a second foreign server. Add the second tunnel with role `1` on the relay and role `2` on the second foreign server.
+
+In both shapes the servers usually end up in different slots — a server with two tunnels puts the second in slot 1, while a foreign server that already has two puts the next one in slot 2. That is fine: only the subnet has to agree, and it comes from the IP pair, not the slot.
 
 ### 3. Verify
 
 From the Iran server:
 
 ```bash
-ping -c4 10.10.10.1
+ping -c4 <peer tunnel IP>      # the "peer:" address from the summary
 ```
 
 Then run option **`3) Diagnose`** on both sides. It checks each tunnel's interface, endpoints, `ip_forward`, `rp_filter`, mark and routing table, and flags any leftover legacy rules.
@@ -268,9 +276,10 @@ sudo ./legendary-gre.sh
 **مراحل:**
 
 1. گزینه‌ی `1` رو بزن. سمت ایران نقش `1`، سمت خارج نقش `2`. IPهای عمومی روی **هر دو سرور یکسان** وارد می‌شن، فقط نقش فرق می‌کنه.
-2. با `ping -c4 10.10.10.1` از سمت ایران تست کن.
-3. گزینه‌ی `3` (Diagnose) رو روی هر دو بزن — خودش رول‌های قدیمی مشکل‌ساز رو پیدا می‌کنه و دستور حذفشون رو می‌ده.
-4. برای فوروارد پورت، گزینه‌ی `4` **فقط روی سرور ایران**.
+2. موقع ساخت، سوال «Tunnel subnet» رو روی هر دو سرور با Enter رد کن. این رنج از روی دو تا IP ساخته می‌شه، پس هر دو سرور خودشون عدد یکسانی درمیارن. آخر کار خط `Subnet` روی هر دو سرور باید **دقیقاً یکی** باشه.
+3. با `ping -c4` به آدرس `peer` که توی خلاصه‌ی آخر نشون داده می‌شه تست کن.
+4. گزینه‌ی `3` (Diagnose) رو روی هر دو بزن — خودش رول‌های قدیمی مشکل‌ساز رو پیدا می‌کنه و دستور حذفشون رو می‌ده.
+5. برای فوروارد پورت، گزینه‌ی `4` **فقط روی سرور ایران**.
 
 **اگه سرور ایران چند تا IP عمومی داره،** موقع اضافه کردن فوروارد ازت می‌پرسه روی کدوم IP اعمال بشه. مثلاً `1` رو بزنی فقط روی `164.37.106.218` رول ساخته می‌شه و `164.37.106.219` دست‌نخورده می‌مونه. `0` یعنی روی همه‌ی IPها. چون یه پورت می‌تونه روی دو تا IP جدا باشه، حذف فورواردها با **شماره‌ی ردیف** انجام می‌شه نه با شماره‌ی پورت.
 
@@ -283,6 +292,12 @@ sudo ./legendary-gre.sh
 ---
 
 ## Changelog
+
+**v1.3.0**
+- **The tunnel subnet is now derived from the pair of public IPs** instead of the local slot number. In v1.2 each server picked the `/30` from its own slot count, so the two ends of a tunnel only agreed when both happened to be in the same slot. A server with two tunnels (for example a relay, or a foreign server that already had tunnels) put the next one in a different slot from the other end, and the two sides came up on different subnets. The README's claim that Iran servers always land in slot 0 was wrong in exactly that case.
+- Reconfiguring an existing tunnel without changing its IPs keeps the subnet it already has, so working v1.2 pairs on `10.10.x.x` are never renumbered by accident.
+- A chosen subnet is checked against the server's other tunnels, interface addresses and routes before it is used.
+- The summary prints the subnet so both servers can be compared at a glance, and Diagnose names a subnet mismatch as a cause when the peer does not answer.
 
 **v1.2.1**
 - Adding a *second* tunnel failed with `idx: unbound variable`. Listing the existing tunnels calls `load_tunnel`, which repopulated `TUN_NAME`, so the "new or existing?" decision always saw a tunnel and skipped the slot allocation. The choice is tracked in its own variable now.
