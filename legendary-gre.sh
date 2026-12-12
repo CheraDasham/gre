@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# Legendary GRE Tunnel Manager  (v1.2.1)
+# Legendary GRE Tunnel Manager  (v1.3.0)
 # IRAN <-> FOREIGN GRE tunnels with REAL CLIENT IP preservation.
 #
 # Copyright (C) 2026 Legendary
@@ -40,7 +40,7 @@
 #
 set -Eeuo pipefail
 
-VERSION="1.2.1"
+VERSION="1.3.0"
 
 trap 'rc=$?; echo; echo "[!] ERROR (exit $rc) at line $LINENO: $BASH_COMMAND" >&2' ERR
 
@@ -144,6 +144,74 @@ detect_local_ip() {
 
 ip_is_local() {
     ip -4 -o addr show 2>/dev/null | awk '{split($4,a,"/"); print a[1]}' | grep -qx "$1"
+}
+
+ip_to_int() {
+    local a b c d
+    IFS=. read -r a b c d <<< "$1"
+    echo $(( (${a:-0} << 24) + (${b:-0} << 16) + (${c:-0} << 8) + ${d:-0} ))
+}
+
+int_to_ip() {
+    local n=$(( $1 & 0xFFFFFFFF ))
+    echo "$(( (n >> 24) & 255 )).$(( (n >> 16) & 255 )).$(( (n >> 8) & 255 )).$(( n & 255 ))"
+}
+
+# The /30 for a tunnel, derived only from its two public IPs in IRAN>FOREIGN
+# order. Both servers are given those two IPs in that order, so both compute
+# the same answer independently. cksum is plain POSIX/coreutils and gives the
+# same CRC on every machine. The result lies in 10.64.0.0/10, which holds 2^20
+# /30 blocks, so two tunnels on one server practically never land together --
+# and subnet_conflict catches it if they do.
+pair_subnet() {
+    local h off
+    h="$(printf '%s>%s' "$1" "$2" | cksum | awk '{print $1}')"
+    off=$(( (h % 1048576) * 4 ))
+    int_to_ip $(( (10 << 24) + (64 << 16) + off ))
+}
+
+# True when net1/len1 and net2/len2 share any address.
+prefixes_overlap() {
+    local a b l mask
+    a="$(ip_to_int "$1")"; b="$(ip_to_int "$3")"
+    l=$(( $2 < $4 ? $2 : $4 ))
+    [ "$l" -eq 0 ] && return 0
+    mask=$(( (0xFFFFFFFF << (32 - l)) & 0xFFFFFFFF ))
+    [ $(( a & mask )) -eq $(( b & mask )) ]
+}
+
+# Prints what on this server already uses <net>/30, and succeeds if anything
+# does. <self> is the tunnel being configured: its own config, address and
+# route do not count as a conflict when it is being reconfigured.
+subnet_conflict() {
+    local net="$1" self="$2" f t l pfx dev rnet rlen
+    for f in "$TUN_DIR"/*.conf; do
+        [ -e "$f" ] || continue
+        t="$(basename "$f" .conf)"
+        [ "$t" = "$self" ] && continue
+        l="$(awk -F'"' '/^TUN_LOCAL_IP=/ {print $2}' "$f")"
+        [ -n "$l" ] || continue
+        if prefixes_overlap "$l" 30 "$net" 30; then
+            echo "tunnel $t ($l)"
+            return 0
+        fi
+    done
+    while read -r pfx dev; do
+        [ -n "$pfx" ] || continue
+        [ "$dev" = "$self" ] && continue
+        rnet="${pfx%/*}"; rlen="${pfx#*/}"
+        [ "$rlen" = "$pfx" ] && rlen=32
+        valid_ip "$rnet" || continue
+        if prefixes_overlap "$rnet" "$rlen" "$net" 30; then
+            echo "$pfx on $dev"
+            return 0
+        fi
+    done < <( {
+        ip -4 route show 2>/dev/null \
+            | awk '$1 != "default" {for(i=2;i<=NF;i++) if($i=="dev"){print $1, $(i+1); break}}'
+        ip -4 -o addr show 2>/dev/null | awk '{print $4, $2}'
+      } || true )
+    return 1
 }
 
 # The public entry-point addresses of this server: the addresses on whichever
@@ -700,6 +768,15 @@ create_tunnel() {
         return 0
     fi
 
+    # Remember what an existing tunnel already uses, so reconfiguring it
+    # without changing its endpoints keeps its subnet instead of renumbering a
+    # working pair behind the other server's back.
+    local old_local="" old_remote="" old_net=""
+    if [ -f "$TUN_DIR/$target.conf" ] && load_tunnel "$target" && [ -n "$TUN_LOCAL_IP" ]; then
+        old_local="$LOCAL_IP"; old_remote="$REMOTE_IP"
+        old_net="$(int_to_ip $(( $(ip_to_int "$TUN_LOCAL_IP") & ~3 )))"
+    fi
+
     clear_tunnel_vars
     TUN_NAME="$target"
 
@@ -738,13 +815,52 @@ create_tunnel() {
         [[ "${yn2:-N}" =~ ^[Yy]$ ]] || { echo "Aborted."; return 0; }
     fi
 
-    # Addressing and isolation follow the slot index, so the operator never has
-    # to pick a subnet, a mark or a routing table by hand.
-    local third=$((10 + idx))
-    if [ "$SIDE" = "IRAN" ]; then
-        TUN_LOCAL_IP="10.10.$third.2"; TUN_PEER_IP="10.10.$third.1"
+    # The tunnel's /30 has to be identical on both servers, and each server
+    # only knows its own tunnels. Taking it from the local slot number (as
+    # v1.2 did) only worked while both ends happened to be in the same slot:
+    # a server with two tunnels puts the second in slot 1, while the far end
+    # may already be using slots 0 and 1 and puts it in slot 2.
+    #
+    # So it is derived from the two public IPs instead, in their IRAN/FOREIGN
+    # order, which both servers are given the same way. Same two IPs in, same
+    # /30 out, on either end, with nothing to coordinate. Interface name, mark
+    # and routing table never leave this server, so they stay slot-based.
+    local derived def_net net_in net hit base
+    derived="$(pair_subnet "$iran_ip" "$foreign_ip")"
+    if [ -n "$old_net" ] && [ "$old_local" = "$LOCAL_IP" ] && [ "$old_remote" = "$REMOTE_IP" ]; then
+        def_net="$old_net"
     else
-        TUN_LOCAL_IP="10.10.$third.1"; TUN_PEER_IP="10.10.$third.2"
+        def_net="$derived"
+    fi
+
+    echo
+    echo "Tunnel subnet - must be the SAME /30 on both servers."
+    echo "  For $iran_ip (IRAN) <-> $foreign_ip (FOREIGN) both servers derive"
+    echo "  $derived/30 on their own, so pressing Enter on both is enough."
+    if [ "$def_net" != "$derived" ]; then
+        echo "  This tunnel currently uses $def_net/30; Enter keeps it."
+    fi
+    read_choice "Tunnel subnet [$def_net/30]: " net_in
+    net="${net_in:-$def_net}"
+    net="${net%/30}"
+    if ! valid_ip "$net" || [ $(( $(ip_to_int "$net") & 3 )) -ne 0 ]; then
+        echo "Invalid subnet. Give the network address of a /30, e.g. $derived"
+        return 0
+    fi
+
+    if hit="$(subnet_conflict "$net" "$TUN_NAME")"; then
+        echo
+        echo "[!] $net/30 overlaps something already on this server: $hit"
+        echo "    Pick another /30 here, and enter the SAME value on the other server."
+        return 0
+    fi
+
+    # FOREIGN side takes .1 and IRAN side .2, as before.
+    base="$(ip_to_int "$net")"
+    if [ "$SIDE" = "IRAN" ]; then
+        TUN_LOCAL_IP="$(int_to_ip $((base + 2)))"; TUN_PEER_IP="$(int_to_ip $((base + 1)))"
+    else
+        TUN_LOCAL_IP="$(int_to_ip $((base + 1)))"; TUN_PEER_IP="$(int_to_ip $((base + 2)))"
     fi
     MARK=$((idx + 1))
     RT_TABLE=$((100 + idx))
@@ -810,6 +926,7 @@ create_tunnel() {
         echo "Local  WAN  : $LOCAL_IP"
         echo "Remote WAN  : $REMOTE_IP"
         echo "Tunnel IP   : $TUN_LOCAL_IP   peer: $TUN_PEER_IP"
+        echo "Subnet      : $net/30   (the other server must show the same)"
         echo "MTU         : $MTU"
         if [ "$SIDE" = "FOREIGN" ]; then
             echo "Return path : fwmark $(printf '0x%x' "$MARK"), routing table $RT_TABLE"
@@ -955,9 +1072,11 @@ diagnose() {
         if ping -c 2 -W 2 "$TUN_PEER_IP" >/dev/null 2>&1; then
             echo "$ok peer $TUN_PEER_IP answers ping"
         else
-            echo "$warn peer $TUN_PEER_IP does not answer ping"
-            echo "       Either the other side is not configured yet, or GRE"
-            echo "       (IP protocol 47) is blocked by the provider firewall."
+            echo "$warn peer $TUN_PEER_IP does not answer ping. Usually one of:"
+            echo "       - the other server has no tunnel for $LOCAL_IP yet"
+            echo "       - the other server uses a different tunnel subnet; both"
+            echo "         must use the same /30 (here: $TUN_LOCAL_IP <-> $TUN_PEER_IP)"
+            echo "       - GRE (IP protocol 47) is blocked by a provider firewall"
             echo "       TCP test instead:  nc -zv $TUN_PEER_IP 22"
         fi
     done < <(tunnel_names)
