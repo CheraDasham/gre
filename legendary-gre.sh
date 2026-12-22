@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# Legendary GRE Tunnel Manager  (v1.3.1)
+# Legendary GRE Tunnel Manager  (v1.4.0)
 # IRAN <-> FOREIGN GRE tunnels with REAL CLIENT IP preservation.
 #
 # Copyright (C) 2026 Legendary
@@ -31,6 +31,13 @@
 #     tunnel-originated connections (CONNMARK) and sends their replies back
 #     through the right tunnel via a policy route, so the real client IP
 #     survives end to end.
+#   * Relay chains. A server can be the FOREIGN end of one tunnel and the
+#     IRAN end of another (Iran -> relay -> foreign). Traffic that arrives
+#     through an incoming tunnel is addressed to this server's TUNNEL IP, not
+#     its public IP, so port forwards published on all addresses also match
+#     on every incoming tunnel. And only REPLY packets get their mark back:
+#     restoring it on the forward direction too would route a relayed
+#     connection straight back into the tunnel it came from.
 #   * No blanket "DROP icmp". It breaks ping through the tunnel for no gain.
 #   * Everything is re-applied from the per-tunnel state files by one systemd
 #     unit, so a reboot restores every tunnel, its sysctls, routing and
@@ -40,7 +47,7 @@
 #
 set -Eeuo pipefail
 
-VERSION="1.3.1"
+VERSION="1.4.0"
 
 trap 'rc=$?; echo; echo "[!] ERROR (exit $rc) at line $LINENO: $BASH_COMMAND" >&2' ERR
 
@@ -277,6 +284,65 @@ del_rules_for_table() {
     return 0
 }
 
+# Largest MTU a GRE tunnel to <remote> can carry: the MTU of the interface
+# that reaches <remote>, minus 24 bytes of outer IP + GRE header. Anything
+# above that cannot pass a full-size packet without fragmenting it.
+gre_max_mtu() {
+    local dev m
+    dev="$(ip route get "$1" 2>/dev/null \
+        | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' || true)"
+    m="$(cat "/sys/class/net/${dev:-none}/mtu" 2>/dev/null || true)"
+    [[ "$m" =~ ^[0-9]+$ ]] || m=1500
+    echo $(( m - 24 ))
+}
+
+# One field of a tunnel's config, read without sourcing the file into the
+# caller's variables.
+conf_get() {
+    awk -F'"' -v k="$2=" 'index($0, k) == 1 {print $2; exit}' "$TUN_DIR/$1.conf" 2>/dev/null || true
+}
+
+# Names of this server's incoming (FOREIGN-role) tunnels, space separated.
+incoming_tunnels() {
+    local t out=""
+    while IFS= read -r t; do
+        [ -n "$t" ] || continue
+        if [ "$(conf_get "$t" SIDE)" = "FOREIGN" ]; then
+            out="${out:+$out }$t"
+        fi
+    done < <(tunnel_names)
+    echo "$out"
+}
+
+# What this server relays. One line per port that arrives through an incoming
+# (FOREIGN-role) tunnel and is passed on through an outgoing (IRAN-role) one,
+# because that port forward is published on all addresses:
+#   in_tun in_remote in_ip proto port out_tun out_peer out_port
+relay_pairs() {
+    local fin t proto lport tport bindip
+    [ -s "$PF_DB" ] || return 0
+    for fin in $(incoming_tunnels); do
+        while IFS='|' read -r t proto lport tport bindip; do
+            [ -n "${t:-}" ] || continue
+            [ -z "${bindip:-}" ] || continue
+            [ "$(conf_get "$t" SIDE)" = "IRAN" ] || continue
+            echo "$fin $(conf_get "$fin" REMOTE_IP) $(conf_get "$fin" TUN_LOCAL_IP)" \
+                 "$proto $lport $t $(conf_get "$t" TUN_PEER_IP) $tport"
+        done < "$PF_DB"
+    done
+    return 0
+}
+
+print_relays() {
+    local in_tun in_remote in_ip proto port out_tun out_peer out_port
+    while read -r in_tun in_remote in_ip proto port out_tun out_peer out_port; do
+        [ -n "${in_tun:-}" ] || continue
+        printf "  %-8s from %-15s %s:%s/%s  ->  %s %s:%s\n" "$in_tun" "$in_remote" \
+            "$in_ip" "$port" "$proto" "$out_tun" "$out_peer" "$out_port"
+    done <<< "$1"
+    return 0
+}
+
 # ------------------------------------------------------------ tunnel state --
 
 tunnel_names() {
@@ -458,6 +524,18 @@ MARK_MASK=1
 while [ "$MARK_MASK" -lt "$MAX_MARK" ]; do MARK_MASK=$(( (MARK_MASK << 1) | 1 )); done
 MASK_HEX="$(printf '0x%x' "$MARK_MASK")"
 
+# Incoming tunnels on this server (FOREIGN role here), one "name tunnel_ip"
+# per line. Traffic relayed by the previous hop arrives on one of these,
+# addressed to that tunnel IP -- never to a public IP of this server.
+RELAY_IN=""
+for c in "${CONFS[@]}"; do
+    [ "$(awk -F'"' '/^SIDE=/ {print $2}' "$c" 2>/dev/null)" = "FOREIGN" ] || continue
+    rn="$(awk -F'"' '/^TUN_NAME=/ {print $2}' "$c" 2>/dev/null)"
+    ra="$(awk -F'"' '/^TUN_LOCAL_IP=/ {print $2}' "$c" 2>/dev/null)"
+    [ -n "$rn" ] && [ -n "$ra" ] && RELAY_IN="${RELAY_IN}${rn} ${ra}"$'\n'
+done
+RELAY_WANT=""
+
 modprobe ip_gre 2>/dev/null || true
 
 sysctl -qw net.ipv4.ip_forward=1 2>/dev/null || true
@@ -503,6 +581,18 @@ for CONF in "${CONFS[@]}"; do
         continue
     fi
 
+    # An MTU above what the link underneath can carry never works: every
+    # full-size packet would have to be fragmented. Versions before 1.4
+    # accepted such values, so cap it here instead of applying it.
+    MTU="${MTU:-1476}"
+    WAN_DEV="$(ip route get "$REMOTE_IP" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
+    LINK_MTU="$(cat "/sys/class/net/${WAN_DEV:-none}/mtu" 2>/dev/null || true)"
+    if [[ "${LINK_MTU:-}" =~ ^[0-9]+$ ]] && [[ "$MTU" =~ ^[0-9]+$ ]] && [ "$MTU" -gt $((LINK_MTU - 24)) ]; then
+        log "WARNING: $TUN_NAME MTU $MTU is more than GRE over $WAN_DEV can carry; using $((LINK_MTU - 24))."
+        log "  Fix it for good with option 1 (reconfigure), same MTU on both servers."
+        MTU=$((LINK_MTU - 24))
+    fi
+
     ip link set "$TUN_NAME" mtu "$MTU" 2>/dev/null || true
     ip link set "$TUN_NAME" txqueuelen 2000 2>/dev/null || true
     ip link set "$TUN_NAME" up
@@ -532,6 +622,17 @@ for CONF in "${CONFS[@]}"; do
         ipt mangle PREROUTING -i "$TUN_NAME" -m conntrack --ctstate NEW \
             -m comment --comment "$TAG" -j CONNMARK --set-mark "$MARK_HEX/$MASK_HEX"
 
+        # This tunnel's marking rule from an earlier tunnel count carries
+        # another mask. Drop it, so the current rule is the only one left.
+        ( iptables-save -t mangle 2>/dev/null || true ) \
+        | grep -- "--comment \"$TAG\"" | grep -- "--set-xmark" \
+        | grep -v -- "--set-xmark $MARK_HEX/$MASK_HEX\$" \
+        | sed -e 's/^-A /-D /' \
+        | while IFS= read -r rule; do
+            [ -n "$rule" ] || continue
+            eval "iptables -t mangle $rule" 2>/dev/null || true
+          done
+
         ip rule show 2>/dev/null | grep -q "fwmark $MARK_HEX/$MASK_HEX lookup $RT_TABLE" \
             || { del_rules_for_table "$RT_TABLE"
                  ip rule add fwmark "$MARK_HEX/$MASK_HEX" lookup "$RT_TABLE"; }
@@ -543,6 +644,7 @@ for CONF in "${CONFS[@]}"; do
     # ------------------------------------------- IRAN: port forwarding ----
     if [ "$SIDE" = "IRAN" ]; then
         n_pf=0
+        n_relay=0
         if [ -s "$PF_DB" ]; then
             # Record format: tunnel|proto|public_port|target_port|bind_ip
             # bind_ip empty -> publish on every public address of this server
@@ -568,6 +670,21 @@ for CONF in "${CONFS[@]}"; do
                         -j DNAT --to-destination "${TUN_PEER_IP}:${tport}"
                 done <<< "$ip_list"
 
+                # Relay: the previous hop forwards to this server's TUNNEL IP
+                # on an incoming tunnel, so a forward published on all
+                # addresses has to answer there too. A forward bound to one
+                # address stays on that address only.
+                if [ -z "$bindip" ]; then
+                    while read -r in_if in_ip; do
+                        [ -n "${in_if:-}" ] || continue
+                        ipt nat PREROUTING -i "$in_if" -d "$in_ip" -p "$proto" --dport "$lport" \
+                            -m comment --comment "$marker" \
+                            -j DNAT --to-destination "${TUN_PEER_IP}:${tport}"
+                        RELAY_WANT="${RELAY_WANT}${in_if} ${in_ip}/32 ${marker}"$'\n'
+                        n_relay=$((n_relay + 1))
+                    done <<< "$RELAY_IN"
+                fi
+
                 ipt filter FORWARD -o "$TUN_NAME" -p "$proto" -d "$TUN_PEER_IP" --dport "$tport" \
                     -m conntrack --ctstate NEW,ESTABLISHED,RELATED \
                     -m comment --comment "$marker" -j ACCEPT
@@ -576,33 +693,56 @@ for CONF in "${CONFS[@]}"; do
                     -m comment --comment "$marker" -j ACCEPT
             done < "$PF_DB"
         fi
-        log "$TUN_NAME (IRAN -> $REMOTE_IP): up, $n_pf port-forward entries"
+        if [ "$n_relay" -gt 0 ]; then
+            log "$TUN_NAME (IRAN -> $REMOTE_IP): up, $n_pf port-forward entries, $n_relay relayed from incoming tunnels"
+        else
+            log "$TUN_NAME (IRAN -> $REMOTE_IP): up, $n_pf port-forward entries"
+        fi
     fi
 done
+
+# Relay rules the current config no longer asks for: the incoming tunnel was
+# removed or renumbered, or the forward is now bound to one address. Only
+# relay rules carry "-i" in nat PREROUTING, so public ones are never touched.
+( iptables-save -t nat 2>/dev/null || true ) \
+| grep -- "--comment \"${PF_TAG}:" | grep -- " -i " \
+| while IFS= read -r rule; do
+    r_if="$(printf '%s\n' "$rule" | sed -n 's/.* -i \([^ ]*\).*/\1/p')"
+    r_ip="$(printf '%s\n' "$rule" | sed -n 's/.* -d \([^ ]*\).*/\1/p')"
+    r_mk="$(printf '%s\n' "$rule" | sed -n 's/.*--comment "\([^"]*\)".*/\1/p')"
+    grep -qxF "$r_if $r_ip $r_mk" <<< "$RELAY_WANT" && continue
+    eval "iptables -t nat ${rule/#-A /-D }" 2>/dev/null || true
+  done
 
 # Restoring the mark is global, not per tunnel: one pair of rules serves every
 # tunnel because the mark value itself says which table to use. They are
 # tagged :global so removing a single tunnel leaves them alone.
 if [ "$ANY_FOREIGN" -eq 1 ]; then
-    # The mask narrows when the highest-numbered tunnel goes away. Drop any
-    # global rule carrying a different mask first, otherwise the old wider one
-    # stays behind and keeps clobbering mark bits that belong to other tools.
-    for tbl in mangle; do
-        ( iptables-save -t "$tbl" 2>/dev/null || true ) \
-        | grep -- "--comment \"${SYS_TAG}:global\"" \
-        | grep -v -- "--nfmask $MASK_HEX " \
-        | sed -e 's/^-A /-D /' \
-        | while IFS= read -r rule; do
-            [ -n "$rule" ] || continue
-            eval "iptables -t $tbl $rule" 2>/dev/null || true
-          done
-    done
-
-    ipt mangle PREROUTING -m comment --comment "${SYS_TAG}:global" \
+    # Replies only (--ctdir REPLY). The forward direction of a connection must
+    # keep mark 0: on a relay it is routed on to the next hop, and a restored
+    # mark would send it to this tunnel's table instead -- which holds nothing
+    # but a default route back into the tunnel it arrived through.
+    ipt mangle PREROUTING -m conntrack --ctdir REPLY -m comment --comment "${SYS_TAG}:global" \
         -j CONNMARK --restore-mark --nfmask "$MASK_HEX" --ctmask "$MASK_HEX"
-    ipt mangle OUTPUT -m comment --comment "${SYS_TAG}:global" \
+    ipt mangle OUTPUT -m conntrack --ctdir REPLY -m comment --comment "${SYS_TAG}:global" \
         -j CONNMARK --restore-mark --nfmask "$MASK_HEX" --ctmask "$MASK_HEX"
+    KEEP_GLOBAL="--ctdir REPLY .*--nfmask $MASK_HEX "
+else
+    KEEP_GLOBAL='^$'    # no FOREIGN tunnel left here: keep none
 fi
+
+# Then drop every other global rule: one with a different mask (the tunnel
+# count changed; a stale wider mask keeps clobbering mark bits that belong to
+# other tools) or the pre-1.4 form without --ctdir. The new rules go in first,
+# so replies are never left without a restore rule in between.
+( iptables-save -t mangle 2>/dev/null || true ) \
+| grep -- "--comment \"${SYS_TAG}:global\"" \
+| grep -v -- "$KEEP_GLOBAL" \
+| sed -e 's/^-A /-D /' \
+| while IFS= read -r rule; do
+    [ -n "$rule" ] || continue
+    eval "iptables -t mangle $rule" 2>/dev/null || true
+  done
 
 exit 0
 UPEOF
@@ -773,9 +913,10 @@ create_tunnel() {
     # Remember what an existing tunnel already uses, so reconfiguring it
     # without changing its endpoints keeps its subnet instead of renumbering a
     # working pair behind the other server's back.
-    local old_local="" old_remote="" old_net="" old_side="" old_table=""
+    local old_local="" old_remote="" old_net="" old_side="" old_table="" old_mtu=""
     if [ -f "$TUN_DIR/$target.conf" ] && load_tunnel "$target" && [ -n "$TUN_LOCAL_IP" ]; then
         old_local="$LOCAL_IP"; old_remote="$REMOTE_IP"; old_side="$SIDE"; old_table="$RT_TABLE"
+        old_mtu="$MTU"
         old_net="$(int_to_ip $(( $(ip_to_int "$TUN_LOCAL_IP") & ~3 )))"
     fi
 
@@ -867,11 +1008,26 @@ create_tunnel() {
     MARK=$((idx + 1))
     RT_TABLE=$((100 + idx))
 
+    # The MTU has to fit in one packet of the link that carries the tunnel
+    # (its MTU minus 24 bytes of GRE). Above that every full-size packet has
+    # to be fragmented, so it is refused rather than accepted silently.
+    local max_mtu min_mtu=1280 def_mtu="$DEFAULT_MTU"
+    max_mtu="$(gre_max_mtu "$REMOTE_IP")"
+    if [ "$max_mtu" -lt "$min_mtu" ]; then min_mtu=576; fi
+    if [[ "$old_mtu" =~ ^[0-9]+$ ]] && [ "$old_mtu" -ge "$min_mtu" ] && [ "$old_mtu" -le "$max_mtu" ]; then
+        def_mtu="$old_mtu"
+    fi
+    if [ "$def_mtu" -gt "$max_mtu" ]; then def_mtu="$max_mtu"; fi
+
     echo
-    read_choice "Tunnel MTU [$DEFAULT_MTU]: " mtu_in
-    MTU="${mtu_in:-$DEFAULT_MTU}"
-    [[ "$MTU" =~ ^[0-9]+$ ]] && [ "$MTU" -ge 576 ] && [ "$MTU" -le 9000 ] \
-        || { echo "Invalid MTU."; return 0; }
+    echo "Tunnel MTU - use the SAME value on both servers (at most $max_mtu here)."
+    read_choice "Tunnel MTU [$def_mtu]: " mtu_in
+    MTU="${mtu_in:-$def_mtu}"
+    if ! [[ "$MTU" =~ ^[0-9]+$ ]] || [ "$MTU" -lt "$min_mtu" ] || [ "$MTU" -gt "$max_mtu" ]; then
+        echo "Invalid MTU. Use $min_mtu-$max_mtu: GRE adds 24 bytes, so a bigger value"
+        echo "does not fit in one packet of the $((max_mtu + 24))-byte link underneath."
+        return 0
+    fi
 
     EXTRA_PUBLIC_IPS=""
     if [ "$SIDE" = "IRAN" ]; then
@@ -956,6 +1112,20 @@ create_tunnel() {
         echo
         echo "Run the same script on the other server with the other role."
         echo "Then test:  ping -c4 $TUN_PEER_IP"
+
+        # A server with tunnels in both roles is a hop in a chain.
+        local rl
+        rl="$(relay_pairs)"
+        if [ -n "$rl" ]; then
+            echo
+            echo "Relay - this server passes these on (a hop in a chain):"
+            print_relays "$rl"
+        elif [ -n "$(incoming_tunnels)" ] && grep -qs '^SIDE="IRAN"' "$TUN_DIR"/*.conf; then
+            echo
+            echo "[i] This server has incoming and outgoing tunnels. To pass traffic from"
+            echo "    an incoming one on, add a port forward on the outgoing tunnel"
+            echo "    (option 4) published on all addresses."
+        fi
     else
         echo "[!] Setup script failed. See the error above."
     fi
@@ -1009,6 +1179,21 @@ show_status() {
             "$(ip route show table "$RT_TABLE" 2>/dev/null | head -1)"
     done < <(tunnel_names)
     [ "$any" -eq 1 ] || echo "  (no FOREIGN-side tunnels on this server)"
+
+    # Only meaningful on a server with tunnels in both roles.
+    if [ -n "$(incoming_tunnels)" ] && grep -qs '^SIDE="IRAN"' "$TUN_DIR"/*.conf; then
+        echo
+        echo "================ Relay (chain hop) ================"
+        local rl
+        rl="$(relay_pairs)"
+        if [ -n "$rl" ]; then
+            print_relays "$rl"
+        else
+            echo "  nothing relayed yet: add a port forward on the outgoing tunnel,"
+            echo "  published on all addresses (option 4)"
+        fi
+    fi
+    return 0
 }
 
 # -------------------------------------------------------------- diagnose ---
@@ -1070,6 +1255,16 @@ diagnose() {
             echo "$bad interface $TUN_NAME does not exist"
         fi
 
+        local maxm livem
+        maxm="$(gre_max_mtu "$REMOTE_IP")"
+        livem="$(cat "/sys/class/net/$TUN_NAME/mtu" 2>/dev/null || echo '?')"
+        if [[ "${MTU:-}" =~ ^[0-9]+$ ]] && [ "$MTU" -gt "$maxm" ]; then
+            echo "$bad MTU $MTU is more than GRE over this link can carry (max $maxm)"
+            echo "       Run option 1 for $TUN_NAME with MTU $maxm or lower, the same on both servers."
+        else
+            echo "$ok MTU ${MTU:-?} (live $livem, max $maxm) - must match the other server"
+        fi
+
         if [ "$SIDE" = "FOREIGN" ]; then
             local mh
             mh="$(printf '0x%x' "$MARK")"
@@ -1085,9 +1280,14 @@ diagnose() {
         fi
 
         if [ "$SIDE" = "IRAN" ]; then
-            local n
+            local n nr
             n="$( ( iptables-save -t nat 2>/dev/null || true ) | grep -c "\"$PF_TAG:$TUN_NAME:" || true )"
-            echo "$ok $n port-forward DNAT rules"
+            nr="$( ( iptables-save -t nat 2>/dev/null || true ) | grep "\"$PF_TAG:$TUN_NAME:" | grep -c -- " -i " || true )"
+            if [ "$nr" -gt 0 ]; then
+                echo "$ok $n port-forward DNAT rules ($nr of them relay incoming-tunnel traffic)"
+            else
+                echo "$ok $n port-forward DNAT rules"
+            fi
         fi
 
         if ping -c 2 -W 2 "$TUN_PEER_IP" >/dev/null 2>&1; then
@@ -1115,6 +1315,36 @@ diagnose() {
         fi
     done < <(tunnel_names)
 
+    local rl
+    rl="$(relay_pairs)"
+    if [ -n "$rl" ]; then
+        echo
+        echo "================ Relay (chain hop) ================"
+        if ( iptables-save -t mangle 2>/dev/null || true ) | grep -- "\"${SYS_TAG}:global\"" \
+             | grep -q -- "--ctdir REPLY"; then
+            echo "$ok mark restore is reply-only, so relayed packets keep their route"
+        else
+            echo "$bad mark restore is not reply-only: relayed connections loop back"
+            echo "       into the tunnel they came from. Restart: systemctl restart $SERVICE_NAME"
+        fi
+        local in_tun in_remote in_ip proto port out_tun out_peer out_port sflag
+        while read -r in_tun in_remote in_ip proto port out_tun out_peer out_port; do
+            [ -n "${in_tun:-}" ] || continue
+            if ( iptables-save -t nat 2>/dev/null || true ) | grep -- " -i $in_tun " \
+                 | grep -- "--dport $port " | grep -q -- "--to-destination $out_peer:$out_port"; then
+                echo "$ok $in_tun $in_ip:$port/$proto -> $out_tun $out_peer:$out_port"
+            else
+                echo "$bad relay rule missing: $in_tun $in_ip:$port/$proto -> $out_tun"
+            fi
+            sflag="-t"
+            if [ "$proto" = "udp" ]; then sflag="-u"; fi
+            if have_cmd ss && [ -n "$(ss -Hln "$sflag" "sport = :$port" 2>/dev/null || true)" ]; then
+                echo "$warn a local service also listens on $port/$proto. What arrives"
+                echo "       through $in_tun on that port is relayed, not delivered to it."
+            fi
+        done <<< "$rl"
+    fi
+
     if [ -r /proc/sys/net/netfilter/nf_conntrack_count ]; then
         echo
         echo "conntrack: $(cat /proc/sys/net/netfilter/nf_conntrack_count)/$(cat /proc/sys/net/netfilter/nf_conntrack_max)"
@@ -1129,12 +1359,17 @@ list_port_forwards() {
     if [ -s "$PF_DB" ]; then
         printf "%-4s %-10s %-8s %-14s %-14s %s\n" \
             "#" "Tunnel" "Proto" "Public port" "Target port" "Bound to"
-        local i=0
+        local i=0 inc bound
+        inc="$(incoming_tunnels)"
         while IFS='|' read -r t proto lport tport bindip; do
             [ -n "${t:-}" ] || continue
             i=$((i + 1))
+            bound="${bindip:-all public IPs}"
+            if [ -z "${bindip:-}" ] && [ -n "$inc" ] && [ "$(conf_get "$t" SIDE)" = "IRAN" ]; then
+                bound="all public IPs + relay from ${inc// /, }"
+            fi
             printf "%-4s %-10s %-8s %-14s %-14s %s\n" \
-                "$i" "$t" "$proto" "$lport" "$tport" "${bindip:-all public IPs}"
+                "$i" "$t" "$proto" "$lport" "$tport" "$bound"
         done < "$PF_DB"
     else
         echo "None."
@@ -1236,6 +1471,16 @@ add_port_forward() {
     else
         echo "[i] Published on every public address of this server."
     fi
+    local inc
+    inc="$(incoming_tunnels)"
+    if [ -n "$inc" ]; then
+        if [ -z "$bindip" ]; then
+            echo "[i] Relay: traffic arriving through ${inc// /, } on port ${lport} is passed on too."
+        else
+            echo "[i] Not relayed: only forwards on all addresses also take traffic"
+            echo "    arriving through ${inc// /, }."
+        fi
+    fi
     echo "[i] No SNAT is applied, so the foreign server sees the real client IP."
     echo "[i] Make sure the FOREIGN server is listening on port ${tport}."
 }
@@ -1321,9 +1566,14 @@ tools_menu() {
 
     case "$sel" in
         1)
+            local max_mtu
+            max_mtu="$(gre_max_mtu "$REMOTE_IP")"
+            echo "Use the SAME value on both servers (at most $max_mtu here)."
             read_choice "New MTU: " m
-            [[ "$m" =~ ^[0-9]+$ ]] && [ "$m" -ge 576 ] && [ "$m" -le 9000 ] \
-                || { echo "Invalid MTU."; return 0; }
+            if ! [[ "$m" =~ ^[0-9]+$ ]] || [ "$m" -lt 576 ] || [ "$m" -gt "$max_mtu" ]; then
+                echo "Invalid MTU. Use 576-$max_mtu: GRE adds 24 bytes to every packet."
+                return 0
+            fi
             ip link set "$TUN_NAME" mtu "$m"
             sed -i "s/^MTU=.*/MTU=\"$m\"/" "$TUN_DIR/$TUN_NAME.conf"
             echo "[+] MTU set to $m and saved."
@@ -1517,11 +1767,16 @@ ensure_helpers_current() {
     write_down_script
     write_service
     systemctl daemon-reload >/dev/null 2>&1 || true
-    if "$UP_SCRIPT" >/dev/null 2>&1; then
+    local out
+    if out="$("$UP_SCRIPT" 2>&1)"; then
         echo "[i] Done. Existing tunnels and port-forwards re-applied."
     else
         echo "[!] Regenerated, but re-applying failed. Run option 3 (Diagnose)."
     fi
+    # Quiet otherwise, but a warning (e.g. an MTU that had to be capped) is
+    # exactly what someone upgrading needs to see.
+    printf '%s\n' "$out" | awk '/WARNING|ERROR/ {p=1; print; next}
+        p && /^\[legendary-gre\]   / {print; next} {p=0}' || true
     echo
 }
 
