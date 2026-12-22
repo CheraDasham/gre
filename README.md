@@ -1,6 +1,6 @@
 # Legendary GRE Tunnel Manager
 
-A menu-driven GRE tunnel manager for **Iran ⇄ Foreign** servers that **preserves the real client IP** end to end, and lets one foreign server terminate tunnels from several Iran servers at once.
+A menu-driven GRE tunnel manager for **Iran ⇄ Foreign** servers that **preserves the real client IP** end to end, lets one foreign server terminate tunnels from several Iran servers at once, and chains servers into relays (Iran → relay → foreign).
 
 Most GRE tunnel scripts masquerade all traffic on the Iran side, so the foreign server only ever sees a single tunnel address. Anything that depends on the client IP — IP limiting, per-user connection counts, abuse tracking, geo logic — becomes useless. This script solves that.
 
@@ -35,6 +35,8 @@ client 5.6.7.8  ──►  IRAN-2  ══ GRE ══╝     sees 1.2.3.4 and 5.6
 - **Built-in diagnostics** — detects the three classic landmines above on an already-configured server and tells you how to remove them.
 - **Port forward manager** — add, list and remove forwards; saved to disk and restored on boot.
 - **Per-IP binding** — on a server with several public addresses, a forward can be published on exactly one of them, leaving the others free.
+- **Relay chains** — a server can be the foreign end of one tunnel and the Iran end of the next. Traffic is passed on hop by hop and the last server still sees the real client IP.
+- **MTU checked against the link** — a value bigger than GRE can carry over the server's link (link MTU − 24) is refused instead of silently causing fragmentation.
 - **MTU scan and iperf3 speed test** over the tunnel.
 
 ---
@@ -77,7 +79,7 @@ Run option **`1) Add / reconfigure a tunnel`** on each server.
 | Iran public IP | *same value on both* | *same value on both* |
 | Foreign public IP | *same value on both* | *same value on both* |
 | Tunnel subnet | Enter (default) | Enter (default) |
-| MTU | `1476` (default) | same |
+| MTU | Enter (`1476` on a 1500-byte link) | **same value** |
 
 Both servers get the **same** pair of public IPs — only the *role* differs. The script warns you if the address you picked for this server isn't actually configured on any of its interfaces, which catches the most common typo.
 
@@ -105,7 +107,20 @@ Run option `1` once per tunnel, on each server involved. Two common shapes:
 
 **Several Iran servers into one foreign server.** The foreign server runs option `1` once for each Iran server; each Iran server runs it once. Every tunnel on the foreign server keeps its own routing table, so a reply to an IRAN-2 client can never go back out the IRAN-1 tunnel.
 
-**A relay.** A server can be the foreign side of one tunnel and the Iran side of another at the same time — for example, it receives a tunnel from an Iran server *and* forwards its own clients to a second foreign server. Add the second tunnel with role `1` on the relay and role `2` on the second foreign server.
+**A relay chain.** A server can be the foreign end of one tunnel and the Iran end of the next. Clients still connect to the Iran server, and the server at the end of the chain still sees their real IP:
+
+```
+client ──► IRAN ══ legend0 ══► RELAY ══ legend1 ══► FOREIGN
+           443 → RELAY:3344    3344 → FOREIGN:3344   (xray on 3344)
+```
+
+1. **IRAN ↔ RELAY** — a normal tunnel: role `1` on IRAN, role `2` on RELAY. On IRAN, forward the public port to RELAY (here `443` → `3344`).
+2. **RELAY ↔ FOREIGN** — a second tunnel: role `1` on RELAY, role `2` on FOREIGN. On RELAY, add a port forward on this tunnel for the same port (`3344` → `3344`), published on **all** addresses.
+
+That is all. A forward published on all addresses also answers on the relay's incoming tunnels, so whatever IRAN sends to `3344` goes straight on to FOREIGN. Option `2) Show status` lists what a relay passes on, and `3) Diagnose` checks every hop. Longer chains are the same two steps repeated per hop.
+
+- A forward bound to one specific address is **not** relayed — only one published on all addresses is.
+- On a relay, a port that is passed on cannot also be served locally for traffic arriving through the incoming tunnel. Use a different port for a local service; Diagnose warns if something local listens on a relayed port.
 
 In both shapes the servers usually end up in different slots — a server with two tunnels puts the second in slot 1, while a foreign server that already has two puts the next one in slot 2. That is fine: only the subnet has to agree, and it comes from the IP pair, not the slot.
 
@@ -164,10 +179,12 @@ There is deliberately **no** `SNAT` or `MASQUERADE`. That is the whole point.
 **Foreign side** — the packet now arrives carrying a public source address that does not belong to the tunnel subnet. Left alone, the reply would leave via the default route straight at the client and be dropped as unsolicited. So:
 
 1. `CONNMARK --set-mark <mark>` on every new connection arriving on a tunnel interface — a different mark per tunnel.
-2. `CONNMARK --restore-mark` in `PREROUTING` and `OUTPUT`, so the reply carries the same mark. One shared pair of rules serves every tunnel, because the mark itself says which table to use.
+2. `CONNMARK --restore-mark` in `PREROUTING` and `OUTPUT`, for **reply packets only** (`--ctdir REPLY`), so the reply carries the same mark. One shared pair of rules serves every tunnel, because the mark itself says which table to use.
 3. `ip rule add fwmark <mark> lookup <table>` per tunnel, each table holding a default route back through its own tunnel.
 
 With two tunnels that is mark `0x1` → table 100 and mark `0x2` → table 101, so a reply to an IRAN-2 client cannot be sent out the IRAN-1 tunnel.
+
+Replies only, because those tables hold nothing but a default route back into their tunnel. On a relay the forward direction of a connection has to be routed on to the next hop; if it got the mark back too, the relay would send the client's own packets straight back where they came from.
 
 `rp_filter` is set to `2` (loose) rather than `0` — strict mode would drop the real client addresses arriving on the tunnel, while `0` disables the check entirely. Loose keeps anti-spoofing protection without breaking the tunnel.
 
@@ -251,6 +268,12 @@ Check that the two tunnels do not share a pair of endpoints — the kernel allow
 **Clients of one Iran server work, clients of the other do not.**
 Run option `3) Diagnose` on the foreign server. Each foreign-side tunnel must show its own fwmark rule and its own routing table with a default route. If two tunnels report the same table, they were not created through option `1` and are sharing a return path.
 
+**Relay: the chain stops at the relay (connection refused or timeout).**
+Before v1.4 a relay did not pass on traffic arriving through a tunnel — it is addressed to the relay's tunnel IP, and forwards only matched its public IPs. Upgrade the relay; the first run re-applies everything. The relay's forward must be published on all addresses, and option `2` must list it under "Relay (chain hop)".
+
+**MTU above 1476.**
+GRE adds 24 bytes, so over a normal 1500-byte link the tunnel can carry at most `1476`. Earlier versions accepted bigger values; v1.4 refuses them, caps an existing one at boot with a warning, and Diagnose marks it `[FAIL]`. Reconfigure the tunnel (option `1`) and press Enter at the MTU prompt, on both servers.
+
 **A port is forwarded on an address it should not be.**
 The forward was added with `0) all of them`. Remove that entry by its number and re-add it, picking the single address you want.
 
@@ -280,6 +303,9 @@ sudo ./legendary-gre.sh
 3. با `ping -c4` به آدرس `peer` که توی خلاصه‌ی آخر نشون داده می‌شه تست کن.
 4. گزینه‌ی `3` (Diagnose) رو روی هر دو بزن — خودش رول‌های قدیمی مشکل‌ساز رو پیدا می‌کنه و دستور حذفشون رو می‌ده.
 5. برای فوروارد پورت، گزینه‌ی `4` **فقط روی سرور ایران**.
+6. سوال MTU رو روی هر دو سرور با Enter رد کن تا عدد یکسانی داشته باشن (روی لینک ۱۵۰۰ بایتی `1476`). بیشتر از این قابل حمل نیست و اسکریپت قبولش نمی‌کنه.
+
+**زنجیره (ایران ← رله ← خارج):** یه سرور می‌تونه هم‌زمان سمت خارجِ یه تانل و سمت ایرانِ تانل بعدی باشه. روی سرور ایران پورت رو به رله فوروارد کن (مثلاً `443` به `3344`)، روی رله هم روی تانل خروجی همون پورت رو (`3344` به `3344`) روی «همه‌ی IPها» فوروارد کن. همین. ترافیکی که از تانل ورودی می‌رسه خودکار به هاپ بعد می‌ره و سرور آخر IP واقعی کاربر رو می‌بینه. گزینه‌ی `2` روی رله بخش «Relay (chain hop)» رو نشون می‌ده.
 
 **اگه سرور ایران چند تا IP عمومی داره،** موقع اضافه کردن فوروارد ازت می‌پرسه روی کدوم IP اعمال بشه. مثلاً `1` رو بزنی فقط روی `164.37.106.218` رول ساخته می‌شه و `164.37.106.219` دست‌نخورده می‌مونه. `0` یعنی روی همه‌ی IPها. چون یه پورت می‌تونه روی دو تا IP جدا باشه، حذف فورواردها با **شماره‌ی ردیف** انجام می‌شه نه با شماره‌ی پورت.
 
@@ -292,6 +318,15 @@ sudo ./legendary-gre.sh
 ---
 
 ## Changelog
+
+**v1.4.0**
+- Relay chains (Iran → relay → foreign) now work. A relay never passed on traffic arriving through a tunnel: it is addressed to the relay's tunnel IP, and port forwards only matched its public IPs, so it was delivered to the relay itself and refused. Forwards published on all addresses now also answer on every incoming tunnel.
+- The return-path mark is restored on reply packets only (`--ctdir REPLY`). Restoring it on every packet sent a relayed connection's own packets back into the tunnel they arrived through. The pre-1.4 rules are replaced on the first run.
+- MTU is checked against the link: above link MTU − 24 is refused at the prompt and in the MTU tool, an existing one is capped at boot with a warning, and Diagnose flags it. Reconfiguring keeps a tunnel's current MTU when it is valid.
+- A marking rule left with an old mask after the tunnel count changed is now removed.
+- Status and the port-forward list show what a relay passes on; Diagnose checks each relayed port, and warns when a local service listens on one.
+- Warnings from the automatic re-apply after an upgrade are shown instead of discarded.
+
 
 **v1.3.1**
 - Reconfiguring a tunnel to a new subnet left the old state live next to the new one: the DNAT to the old peer address stayed first in the chain and kept winning, and the old address stayed on the interface. Reconfigure now rebuilds the link when its addressing, endpoints or role change, and otherwise only clears the port-forward rules it rebuilds anyway.
