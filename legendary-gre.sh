@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# Legendary GRE Tunnel Manager  (v1.4.0)
+# Legendary GRE Tunnel Manager  (v1.5.0)
 # IRAN <-> FOREIGN GRE tunnels with REAL CLIENT IP preservation.
 #
 # Copyright (C) 2026 Legendary
@@ -38,6 +38,12 @@
 #     on every incoming tunnel. And only REPLY packets get their mark back:
 #     restoring it on the forward direction too would route a relayed
 #     connection straight back into the tunnel it came from.
+#   * Three transports, one tunnel. Plain GRE (IP protocol 47), GRE inside
+#     UDP (kernel FOU), or GRE inside UDP dressed up as TCP by mimic (eBPF,
+#     in the kernel too). All three are the same kernel GRE device, so the
+#     real-IP routing, relays and port forwards are identical on each; only
+#     what the packets look like on the wire changes. That matters on routes
+#     that throttle GRE, or everything but TCP.
 #   * No blanket "DROP icmp". It breaks ping through the tunnel for no gain.
 #   * Everything is re-applied from the per-tunnel state files by one systemd
 #     unit, so a reboot restores every tunnel, its sysctls, routing and
@@ -47,7 +53,7 @@
 #
 set -Eeuo pipefail
 
-VERSION="1.4.0"
+VERSION="1.5.0"
 
 trap 'rc=$?; echo; echo "[!] ERROR (exit $rc) at line $LINENO: $BASH_COMMAND" >&2' ERR
 
@@ -71,6 +77,13 @@ UP_SCRIPT="/usr/local/sbin/legendary-gre-up.sh"
 DOWN_SCRIPT="/usr/local/sbin/legendary-gre-down.sh"
 SERVICE_NAME="legendary-gre.service"
 SERVICE_FILE="/etc/systemd/system/$SERVICE_NAME"
+
+# Encapsulated transports: FOU receivers this script opened (so it only ever
+# closes its own), and the block it keeps in mimic's per-interface config.
+FOU_STATE="$BASE_DIR/fou.ports"
+MIMIC_DIR="/etc/mimic"
+MIMIC_BEGIN="# >>> legendary-gre (managed block, edited by legendary-gre.sh) >>>"
+MIMIC_END="# <<< legendary-gre <<<"
 
 TAG_PREFIX="LEGENDARY_GRE_"
 SYS_TAG="${TAG_PREFIX}SYS"
@@ -152,7 +165,7 @@ detect_local_ip() {
 }
 
 ip_is_local() {
-    ip -4 -o addr show 2>/dev/null | awk '{split($4,a,"/"); print a[1]}' | grep -qx "$1"
+    grep -qxF "$1" <<< "$(ip -4 -o addr show 2>/dev/null | awk '{split($4,a,"/"); print a[1]}' || true)"
 }
 
 ip_to_int() {
@@ -284,16 +297,163 @@ del_rules_for_table() {
     return 0
 }
 
-# Largest MTU a GRE tunnel to <remote> can carry: the MTU of the interface
-# that reaches <remote>, minus 24 bytes of outer IP + GRE header. Anything
+# Bytes each transport adds to every packet:
+#   gre      outer IP 20 + GRE 4
+#   fou      outer IP 20 + UDP 8 + GRE 4
+#   faketcp  as fou, plus the 12 bytes mimic needs to turn UDP into TCP
+transport_overhead() {
+    case "${1:-gre}" in
+        fou) echo 32 ;;
+        faketcp) echo 44 ;;
+        *) echo 24 ;;
+    esac
+}
+
+transport_label() {
+    case "${1:-gre}" in
+        fou) echo "GRE over UDP (FOU)" ;;
+        faketcp) echo "GRE over fake TCP (FOU + mimic)" ;;
+        *) echo "GRE" ;;
+    esac
+}
+
+# Largest MTU a tunnel to <remote> can carry with <transport>: the MTU of the
+# interface that reaches <remote>, minus that transport's overhead. Anything
 # above that cannot pass a full-size packet without fragmenting it.
-gre_max_mtu() {
+tunnel_max_mtu() {
     local dev m
     dev="$(ip route get "$1" 2>/dev/null \
         | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' || true)"
     m="$(cat "/sys/class/net/${dev:-none}/mtu" 2>/dev/null || true)"
     [[ "$m" =~ ^[0-9]+$ ]] || m=1500
-    echo $(( m - 24 ))
+    echo $(( m - $(transport_overhead "${2:-gre}") ))
+}
+
+# Default port of an encapsulated tunnel, derived from the IP pair like the
+# subnet, so both servers arrive at the same number on their own. Kept below
+# 32768, outside Linux's default range for outgoing (ephemeral) ports.
+pair_port() {
+    local h
+    h="$(printf 'port:%s>%s' "$1" "$2" | cksum | awk '{print $1}')"
+    echo $(( 20000 + h % 12000 ))
+}
+
+# True when something on this server already listens on <port>, TCP or UDP.
+port_busy() {
+    have_cmd ss || return 1
+    [ -n "$(ss -Hlntu "sport = :$1" 2>/dev/null || true)" ]
+}
+
+# mimic (https://github.com/hack3ric/mimic) dresses UDP up as TCP inside the
+# kernel with eBPF, so it costs about as little as GRE itself. Prebuilt
+# packages exist for Debian 12/13 and Ubuntu 24.04 on x86_64; its small kernel
+# module is built by DKMS for the running kernel, which is why that kernel's
+# headers have to be installable.
+ensure_mimic() {
+    if have_cmd mimic && modinfo mimic >/dev/null 2>&1; then
+        modprobe mimic 2>/dev/null || true
+        return 0
+    fi
+
+    local kver kmaj kmin arch codename osid api urls tmpd flavor
+    kver="$(uname -r)"
+    IFS=. read -r kmaj kmin _ <<< "$kver"
+    kmin="${kmin%%[!0-9]*}"
+    arch="$(dpkg --print-architecture 2>/dev/null || echo unknown)"
+    # Subshells: /etc/os-release sets VERSION, which would clobber ours.
+    codename="$(. /etc/os-release 2>/dev/null; echo "${VERSION_CODENAME:-}")"
+    osid="$(. /etc/os-release 2>/dev/null; echo "${ID:-}")"
+
+    echo
+    echo "[+] Installing mimic (makes the tunnel look like TCP)..."
+    if [ "${kmaj:-0}" -lt 6 ] || { [ "$kmaj" -eq 6 ] && [ "${kmin:-0}" -lt 1 ]; }; then
+        echo "[!] mimic needs Linux 6.1 or newer; this server runs $kver."
+        return 1
+    fi
+    case "$codename" in
+        bookworm|trixie|noble) ;;
+        *)  echo "[!] No prebuilt mimic package for '${codename:-this OS}'."
+            echo "    Supported: Debian 12 (bookworm), Debian 13 (trixie), Ubuntu 24.04 (noble)."
+            return 1 ;;
+    esac
+
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq || true
+    if ! apt-get install -y dkms wget >/dev/null; then
+        echo "[!] Could not install dkms."
+        return 1
+    fi
+    if ! apt-get install -y "linux-headers-$kver" >/dev/null 2>&1; then
+        if [ "$osid" = "ubuntu" ]; then flavor="${kver##*-}"; else flavor="${kver#*-}"; fi
+        echo "[!] Headers for the running kernel ($kver) are not available any more."
+        echo "    Install the current kernel and its headers, reboot, then run option 1 again:"
+        echo "      apt-get install -y linux-image-$flavor linux-headers-$flavor && reboot"
+        echo "    (the tunnels come back by themselves after the reboot)"
+        return 1
+    fi
+
+    api="https://api.github.com/repos/hack3ric/mimic/releases/latest"
+    urls="$( (wget -qO- "$api" 2>/dev/null || curl -fsSL "$api" 2>/dev/null || true) \
+        | grep -oE 'https://[^"]+\.deb' | grep "/${codename}_mimic" | grep -v dbgsym \
+        | grep "_${arch}\.deb" || true)"
+    tmpd="$(mktemp -d)"
+    if [ -n "$urls" ]; then
+        (cd "$tmpd" && printf '%s\n' "$urls" | xargs -n1 wget -q) || true
+    fi
+    if ls "$tmpd"/*.deb >/dev/null 2>&1; then
+        if ! apt-get install -y "$tmpd"/*.deb >/dev/null; then
+            echo "[!] Installing the mimic packages failed."
+            rm -rf "$tmpd"
+            return 1
+        fi
+    elif ! apt-get install -y mimic >/dev/null 2>&1; then
+        echo "[!] Could not download mimic from GitHub, and this OS's repository has none."
+        rm -rf "$tmpd"
+        return 1
+    fi
+    rm -rf "$tmpd"
+
+    if ! modprobe mimic 2>/dev/null; then
+        echo "[!] mimic is installed but its kernel module did not load."
+        echo "    Check:  dkms status; modprobe mimic"
+        return 1
+    fi
+    echo "[+] mimic ready: $(mimic --version 2>/dev/null | head -1)"
+    return 0
+}
+
+# Undo everything the encapsulated transports set up outside iptables: this
+# script's block in every mimic config (other lines are kept, and mimic is
+# only stopped where no filter at all is left) and the FOU receivers it
+# opened. Used when the last tunnel goes.
+encap_cleanup_all() {
+    local f ifc rest p
+    for f in "$MIMIC_DIR"/*.conf; do
+        [ -e "$f" ] || continue
+        grep -qF -- "$MIMIC_BEGIN" "$f" || continue
+        ifc="$(basename "$f" .conf)"
+        rest="$(awk -v b="$MIMIC_BEGIN" -v e="$MIMIC_END" \
+            '$0 == b {s=1; next} $0 == e {s=0; next} !s' "$f")"
+        if grep -qE '^[[:space:]]*filter[[:space:]]*=' <<< "$rest"; then
+            printf '%s\n' "$rest" > "$f"
+            systemctl restart "mimic@$ifc" >/dev/null 2>&1 || true
+        else
+            systemctl disable --now "mimic@$ifc" >/dev/null 2>&1 || true
+            if [ -n "$(grep -vE '^[[:space:]]*(#|$)' <<< "$rest" || true)" ]; then
+                printf '%s\n' "$rest" > "$f"
+            else
+                rm -f "$f"
+            fi
+        fi
+    done
+    if [ -f "$FOU_STATE" ]; then
+        while IFS= read -r p; do
+            [ -n "$p" ] || continue
+            ip fou del port "$p" 2>/dev/null || true
+        done < "$FOU_STATE"
+        rm -f "$FOU_STATE"
+    fi
+    return 0
 }
 
 # One field of a tunnel's config, read without sourcing the file into the
@@ -359,6 +519,7 @@ clear_tunnel_vars() {
     SIDE=""; TUN_NAME=""; LOCAL_IP=""; REMOTE_IP=""
     TUN_LOCAL_IP=""; TUN_PEER_IP=""; TUN_LOCAL_CIDR=""
     MTU=""; MARK=""; RT_TABLE=""; EXTRA_PUBLIC_IPS=""
+    TRANSPORT=""; ENCAP_PORT=""
 }
 
 load_tunnel() {
@@ -385,6 +546,8 @@ MTU="$MTU"
 MARK="$MARK"
 RT_TABLE="$RT_TABLE"
 EXTRA_PUBLIC_IPS="${EXTRA_PUBLIC_IPS:-}"
+TRANSPORT="${TRANSPORT:-gre}"
+ENCAP_PORT="${ENCAP_PORT:-}"
 EOF
     chmod 600 "$TUN_DIR/$TUN_NAME.conf"
 }
@@ -457,6 +620,10 @@ TUN_DIR="$BASE_DIR/tunnels"
 PF_DB="$BASE_DIR/portforwards.db"
 SYS_TAG="LEGENDARY_GRE_SYS"
 PF_TAG="LEGENDARY_GRE_PF"
+FOU_STATE="$BASE_DIR/fou.ports"
+MIMIC_DIR="/etc/mimic"
+MIMIC_BEGIN="# >>> legendary-gre (managed block, edited by legendary-gre.sh) >>>"
+MIMIC_END="# <<< legendary-gre <<<"
 
 log() { echo "[legendary-gre] $*"; }
 
@@ -511,6 +678,56 @@ public_ips() {
     return 0
 }
 
+# Keep the kernel from ever handing <port> out as the source port of an
+# outgoing connection. mimic claims every TCP packet for a fake-TCP tunnel's
+# port, so a normal connection that happened to get that port would break.
+reserve_port() {
+    local f=/proc/sys/net/ipv4/ip_local_reserved_ports cur
+    [ -w "$f" ] || return 0
+    cur="$(cat "$f" 2>/dev/null || true)"
+    grep -qE "(^|,)$1(,|\$)" <<< "$cur" && return 0
+    echo "${cur:+$cur,}$1" > "$f" 2>/dev/null || true
+    return 0
+}
+
+# Rewrite this script's block in /etc/mimic/<iface>.conf with <filters> (one
+# "filter = ..." line each, may be empty) and keep every other line as it is.
+# Returns 0 only if the file actually changed.
+mimic_set_block() {
+    local f="$MIMIC_DIR/$1.conf" filters="$2" old new
+    old="$(cat "$f" 2>/dev/null || true)"
+    new="$(printf '%s\n' "$old" | awk -v b="$MIMIC_BEGIN" -v e="$MIMIC_END" \
+        '$0 == b {s=1; next} $0 == e {s=0; next} !s')"
+    if [ -n "$filters" ]; then
+        local nl=$'\n'
+        new="${new:+$new$nl}$MIMIC_BEGIN$nl$filters$nl$MIMIC_END"
+    fi
+    [ "$old" = "$new" ] && return 1
+    mkdir -p "$MIMIC_DIR"
+    if [ -n "$(grep -vE '^[[:space:]]*(#|$)' <<< "$new" || true)" ]; then
+        printf '%s\n' "$new" > "$f"
+    else
+        rm -f "$f"
+    fi
+    return 0
+}
+
+# Start, restart or stop mimic@<iface> to match its config. Stopped only when
+# no filter at all is left in the file -- ours or anyone else's.
+mimic_apply() {
+    local ifc="$1" changed="$2" f="$MIMIC_DIR/$1.conf"
+    if [ -f "$f" ] && grep -qE '^[[:space:]]*filter[[:space:]]*=' "$f"; then
+        systemctl enable "mimic@$ifc" >/dev/null 2>&1 || true
+        if [ "$changed" -eq 1 ] || ! systemctl is-active --quiet "mimic@$ifc"; then
+            systemctl restart "mimic@$ifc" >/dev/null 2>&1 \
+                || log "ERROR: mimic@$ifc did not start. Check: journalctl -u mimic@$ifc -n 30"
+        fi
+    else
+        systemctl disable --now "mimic@$ifc" >/dev/null 2>&1 || true
+    fi
+    return 0
+}
+
 # The mark mask is the smallest all-ones value that can still tell every
 # configured tunnel apart. Keeping it as narrow as the tunnel count allows
 # means the CONNMARK rules leave the high bits -- where WireGuard and friends
@@ -535,8 +752,42 @@ for c in "${CONFS[@]}"; do
     [ -n "$rn" ] && [ -n "$ra" ] && RELAY_IN="${RELAY_IN}${rn} ${ra}"$'\n'
 done
 RELAY_WANT=""
+MIMIC_WANT=""   # "iface filter = ..." per fake-TCP tunnel
 
 modprobe ip_gre 2>/dev/null || true
+
+# FOU receivers: every UDP port an encapsulated tunnel uses gets one, which
+# hands what arrives on it to GRE. Opened before the tunnels come up, and the
+# ones this script opened earlier but no tunnel uses any more are closed.
+FOU_WANT=""
+for c in "${CONFS[@]}"; do
+    trn="$(awk -F'"' '/^TRANSPORT=/ {print $2}' "$c" 2>/dev/null)"
+    p="$(awk -F'"' '/^ENCAP_PORT=/ {print $2}' "$c" 2>/dev/null)"
+    case "$trn" in fou|faketcp) [ -n "$p" ] && FOU_WANT="${FOU_WANT}${p}"$'\n' ;; esac
+done
+FOU_WANT="$(printf '%s' "$FOU_WANT" | awk 'NF && !s[$0]++')"
+if [ -n "$FOU_WANT" ]; then
+    modprobe fou 2>/dev/null || true
+    FOU_NOW="$(ip fou show 2>/dev/null || true)"
+    while IFS= read -r p; do
+        [ -n "$p" ] || continue
+        grep -qE "^port $p ipproto 47( |\$)" <<< "$FOU_NOW" && continue
+        ip fou add port "$p" ipproto 47 2>/dev/null \
+            || log "ERROR: could not open FOU port $p (something else is using it?)"
+    done <<< "$FOU_WANT"
+fi
+if [ -f "$FOU_STATE" ]; then
+    while IFS= read -r p; do
+        [ -n "$p" ] || continue
+        grep -qxF "$p" <<< "$FOU_WANT" && continue
+        ip fou del port "$p" 2>/dev/null || true
+    done < "$FOU_STATE"
+fi
+if [ -n "$FOU_WANT" ]; then
+    printf '%s\n' "$FOU_WANT" > "$FOU_STATE"
+else
+    rm -f "$FOU_STATE"
+fi
 
 sysctl -qw net.ipv4.ip_forward=1 2>/dev/null || true
 # Loose reverse-path (2), not 0: still filters spoofing, but does not drop the
@@ -553,21 +804,44 @@ for CONF in "${CONFS[@]}"; do
     SIDE=""; TUN_NAME=""; LOCAL_IP=""; REMOTE_IP=""
     TUN_LOCAL_IP=""; TUN_PEER_IP=""; TUN_LOCAL_CIDR=""
     MTU=""; MARK=""; RT_TABLE=""; EXTRA_PUBLIC_IPS=""
+    TRANSPORT=""; ENCAP_PORT=""
     # shellcheck disable=SC1090
     . "$CONF"
     [ -n "$TUN_NAME" ] || continue
+    case "${TRANSPORT:-gre}" in fou|faketcp) ;; *) TRANSPORT="gre" ;; esac
+    if [ "$TRANSPORT" != "gre" ] && ! [[ "${ENCAP_PORT:-}" =~ ^[0-9]+$ ]]; then
+        log "ERROR: $TUN_NAME uses $TRANSPORT but has no port. Reconfigure it with option 1."
+        continue
+    fi
 
     TAG="${SYS_TAG}:${TUN_NAME}"
 
     # ------------------------------------------------------------ tunnel --
-    if ip link show "$TUN_NAME" >/dev/null 2>&1; then
-        # change in place so the interface (and anything using it) is not torn down
-        ip tunnel change "$TUN_NAME" mode gre local "$LOCAL_IP" remote "$REMOTE_IP" ttl 255 2>/dev/null || {
-            ip tunnel del "$TUN_NAME" 2>/dev/null
+    # Left alone when it already has these endpoints and this encapsulation,
+    # so re-running never disturbs a working tunnel. Otherwise recreated:
+    # "ip tunnel change" cannot add, drop or re-port FOU encapsulation.
+    CUR="$(ip -d link show "$TUN_NAME" 2>/dev/null || true)"
+    KEEP=0
+    if [ -n "$CUR" ] && grep -q "remote $REMOTE_IP " <<< "$CUR" && grep -q "local $LOCAL_IP " <<< "$CUR"; then
+        if [ "$TRANSPORT" = "gre" ]; then
+            grep -q "encap fou" <<< "$CUR" || KEEP=1
+        else
+            # (iproute2 before 2018 printed no space between the two ports)
+            grep -qE "encap fou encap-sport $ENCAP_PORT ?encap-dport $ENCAP_PORT( |\$)" <<< "$CUR" && KEEP=1
+        fi
+    fi
+    if [ "$KEEP" -eq 0 ]; then
+        if [ -n "$CUR" ]; then
+            ip tunnel del "$TUN_NAME" 2>/dev/null || ip link del "$TUN_NAME" 2>/dev/null || true
+        fi
+        if [ "$TRANSPORT" = "gre" ]; then
             ip tunnel add "$TUN_NAME" mode gre local "$LOCAL_IP" remote "$REMOTE_IP" ttl 255
-        }
-    else
-        ip tunnel add "$TUN_NAME" mode gre local "$LOCAL_IP" remote "$REMOTE_IP" ttl 255
+        else
+            # Fixed source port, same as the destination: the whole tunnel is
+            # one UDP flow, which mimic turns into one TCP connection.
+            ip link add "$TUN_NAME" type gre local "$LOCAL_IP" remote "$REMOTE_IP" ttl 255 \
+                encap fou encap-sport "$ENCAP_PORT" encap-dport "$ENCAP_PORT"
+        fi
     fi
 
     # The kernel keys GRE tunnels on (local, remote, key) -- NOT on the
@@ -584,13 +858,14 @@ for CONF in "${CONFS[@]}"; do
     # An MTU above what the link underneath can carry never works: every
     # full-size packet would have to be fragmented. Versions before 1.4
     # accepted such values, so cap it here instead of applying it.
-    MTU="${MTU:-1476}"
+    case "$TRANSPORT" in fou) OVH=32 ;; faketcp) OVH=44 ;; *) OVH=24 ;; esac
+    MTU="${MTU:-$((1500 - OVH))}"
     WAN_DEV="$(ip route get "$REMOTE_IP" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
     LINK_MTU="$(cat "/sys/class/net/${WAN_DEV:-none}/mtu" 2>/dev/null || true)"
-    if [[ "${LINK_MTU:-}" =~ ^[0-9]+$ ]] && [[ "$MTU" =~ ^[0-9]+$ ]] && [ "$MTU" -gt $((LINK_MTU - 24)) ]; then
-        log "WARNING: $TUN_NAME MTU $MTU is more than GRE over $WAN_DEV can carry; using $((LINK_MTU - 24))."
+    if [[ "${LINK_MTU:-}" =~ ^[0-9]+$ ]] && [[ "$MTU" =~ ^[0-9]+$ ]] && [ "$MTU" -gt $((LINK_MTU - OVH)) ]; then
+        log "WARNING: $TUN_NAME MTU $MTU is more than $TRANSPORT over $WAN_DEV can carry; using $((LINK_MTU - OVH))."
         log "  Fix it for good with option 1 (reconfigure), same MTU on both servers."
-        MTU=$((LINK_MTU - 24))
+        MTU=$((LINK_MTU - OVH))
     fi
 
     ip link set "$TUN_NAME" mtu "$MTU" 2>/dev/null || true
@@ -599,9 +874,39 @@ for CONF in "${CONFS[@]}"; do
     ip addr replace "$TUN_LOCAL_CIDR" dev "$TUN_NAME"
     set_proc "/proc/sys/net/ipv4/conf/$TUN_NAME/rp_filter" 2
 
+    if [ "$TRANSPORT" = "faketcp" ]; then
+        # mimic moves 12 bytes of every packet before the network card fills
+        # in an offloaded inner TCP checksum, so that checksum lands in the
+        # wrong place and the far end drops every TCP packet -- ping still
+        # works, which makes it look like a firewall. Checksum in software.
+        if command -v ethtool >/dev/null 2>&1; then
+            ethtool -K "$TUN_NAME" tx off gso off >/dev/null 2>&1 \
+                || log "WARNING: could not turn off checksum offload on $TUN_NAME"
+        else
+            log "ERROR: ethtool is missing, so TCP through $TUN_NAME will fail: apt-get install ethtool"
+        fi
+        reserve_port "$ENCAP_PORT"
+        # The FOREIGN end waits for the fake TCP connection (local=), the
+        # IRAN end opens it (remote=).
+        if [ "$SIDE" = "FOREIGN" ]; then
+            MIMIC_WANT="${MIMIC_WANT}${WAN_DEV:-?} filter = local=${LOCAL_IP}:${ENCAP_PORT}"$'\n'
+        else
+            MIMIC_WANT="${MIMIC_WANT}${WAN_DEV:-?} filter = remote=${REMOTE_IP}:${ENCAP_PORT}"$'\n'
+        fi
+    fi
+
     # --------------------------------------------------------- base rules --
-    # GRE (IP protocol 47) from this peer only.
-    ipt filter INPUT -p gre -s "$REMOTE_IP" -m comment --comment "$TAG" -j ACCEPT
+    # The tunnel's own packets, from this peer only.
+    case "$TRANSPORT" in
+        gre)
+            ipt filter INPUT -p gre -s "$REMOTE_IP" -m comment --comment "$TAG" -j ACCEPT ;;
+        *)
+            ipt filter INPUT -p udp -s "$REMOTE_IP" --dport "$ENCAP_PORT" -m comment --comment "$TAG" -j ACCEPT
+            if [ "$TRANSPORT" = "faketcp" ]; then
+                # mimic's own handshake and keepalives are real TCP packets.
+                ipt filter INPUT -p tcp -s "$REMOTE_IP" --dport "$ENCAP_PORT" -m comment --comment "$TAG" -j ACCEPT
+            fi ;;
+    esac
 
     # Clamp MSS so forwarded TCP fits the tunnel MTU without fragmenting.
     ipt mangle FORWARD -o "$TUN_NAME" -p tcp --tcp-flags SYN,RST SYN \
@@ -633,12 +938,12 @@ for CONF in "${CONFS[@]}"; do
             eval "iptables -t mangle $rule" 2>/dev/null || true
           done
 
-        ip rule show 2>/dev/null | grep -q "fwmark $MARK_HEX/$MASK_HEX lookup $RT_TABLE" \
+        grep -q "fwmark $MARK_HEX/$MASK_HEX lookup $RT_TABLE" <<< "$(ip rule show 2>/dev/null)" \
             || { del_rules_for_table "$RT_TABLE"
                  ip rule add fwmark "$MARK_HEX/$MASK_HEX" lookup "$RT_TABLE"; }
         ip route replace default via "$TUN_PEER_IP" dev "$TUN_NAME" table "$RT_TABLE"
 
-        log "$TUN_NAME (FOREIGN <- $REMOTE_IP): up, mark $MARK_HEX/$MASK_HEX, table $RT_TABLE"
+        log "$TUN_NAME (FOREIGN <- $REMOTE_IP, $TRANSPORT): up, mark $MARK_HEX/$MASK_HEX, table $RT_TABLE"
     fi
 
     # ------------------------------------------- IRAN: port forwarding ----
@@ -694,9 +999,9 @@ for CONF in "${CONFS[@]}"; do
             done < "$PF_DB"
         fi
         if [ "$n_relay" -gt 0 ]; then
-            log "$TUN_NAME (IRAN -> $REMOTE_IP): up, $n_pf port-forward entries, $n_relay relayed from incoming tunnels"
+            log "$TUN_NAME (IRAN -> $REMOTE_IP, $TRANSPORT): up, $n_pf port-forward entries, $n_relay relayed from incoming tunnels"
         else
-            log "$TUN_NAME (IRAN -> $REMOTE_IP): up, $n_pf port-forward entries"
+            log "$TUN_NAME (IRAN -> $REMOTE_IP, $TRANSPORT): up, $n_pf port-forward entries"
         fi
     fi
 done
@@ -743,6 +1048,27 @@ fi
     [ -n "$rule" ] || continue
     eval "iptables -t mangle $rule" 2>/dev/null || true
   done
+
+# ----------------------------------------------------------------- mimic --
+# One mimic instance per network interface, configured in
+# /etc/mimic/<iface>.conf. This script owns only its marked block in there;
+# interfaces that had a block but no longer need one get it removed.
+MIMIC_FILES=("$MIMIC_DIR"/*.conf)
+MIMIC_HAD=""
+if [ "${#MIMIC_FILES[@]}" -gt 0 ]; then
+    MIMIC_HAD="$(grep -lF -- "$MIMIC_BEGIN" "${MIMIC_FILES[@]}" 2>/dev/null \
+        | sed 's#.*/##; s/\.conf$//' || true)"
+fi
+if [ -n "$MIMIC_WANT" ] && ! command -v mimic >/dev/null 2>&1; then
+    log "ERROR: a tunnel uses fake TCP but mimic is not installed. Run legendary-gre.sh, option 1."
+fi
+for ifc in $( { awk '{print $1}' <<< "$MIMIC_WANT"; printf '%s\n' "$MIMIC_HAD"; } | awk 'NF && !s[$0]++' ); do
+    [ "$ifc" = "?" ] && { log "ERROR: no route to a fake-TCP peer, mimic not configured"; continue; }
+    lines="$(awk -v i="$ifc" '$1 == i {sub(/^[^ ]+ /, ""); print}' <<< "$MIMIC_WANT")"
+    changed=0
+    mimic_set_block "$ifc" "$lines" && changed=1
+    command -v mimic >/dev/null 2>&1 && mimic_apply "$ifc" "$changed"
+done
 
 exit 0
 UPEOF
@@ -796,6 +1122,15 @@ for CONF in "$TUN_DIR"/*.conf; do
 
     ip tunnel del "$TUN_NAME" 2>/dev/null || ip link del "$TUN_NAME" 2>/dev/null || true
 done
+
+# FOU receivers this script opened. The list stays on disk: the next start
+# rebuilds it anyway. mimic configs are left alone -- they only hold filters,
+# and the next start rewrites them if anything changed.
+if [ -f "$BASE_DIR/fou.ports" ]; then
+    while IFS= read -r p; do
+        [ -n "$p" ] && ip fou del port "$p" 2>/dev/null
+    done < "$BASE_DIR/fou.ports"
+fi
 exit 0
 DOWNEOF
     chmod 700 "$DOWN_SCRIPT"
@@ -914,9 +1249,10 @@ create_tunnel() {
     # without changing its endpoints keeps its subnet instead of renumbering a
     # working pair behind the other server's back.
     local old_local="" old_remote="" old_net="" old_side="" old_table="" old_mtu=""
+    local old_transport="" old_port=""
     if [ -f "$TUN_DIR/$target.conf" ] && load_tunnel "$target" && [ -n "$TUN_LOCAL_IP" ]; then
         old_local="$LOCAL_IP"; old_remote="$REMOTE_IP"; old_side="$SIDE"; old_table="$RT_TABLE"
-        old_mtu="$MTU"
+        old_mtu="$MTU"; old_transport="${TRANSPORT:-gre}"; old_port="${ENCAP_PORT:-}"
         old_net="$(int_to_ip $(( $(ip_to_int "$TUN_LOCAL_IP") & ~3 )))"
     fi
 
@@ -1008,13 +1344,78 @@ create_tunnel() {
     MARK=$((idx + 1))
     RT_TABLE=$((100 + idx))
 
+    # How the tunnel travels between the two servers. All three are the same
+    # kernel GRE device, so real-IP routing, relays and port forwards behave
+    # the same; only what the packets look like on the wire changes, which
+    # is what counts on a route that throttles GRE, or everything but TCP.
+    local tr_in tr_num=1
+    case "${old_transport:-gre}" in fou) tr_num=2 ;; faketcp) tr_num=3 ;; esac
+    echo
+    echo "Transport - must be the SAME on both servers:"
+    echo "  1) GRE                (IP protocol 47, the lightest)"
+    echo "  2) GRE over UDP       (FOU: for routes that block or throttle GRE)"
+    echo "  3) GRE over fake TCP  (FOU + mimic: for routes where only TCP passes cleanly)"
+    read_choice "Transport [1-3, default $tr_num]: " tr_in
+    case "${tr_in:-$tr_num}" in
+        1) TRANSPORT="gre" ;;
+        2) TRANSPORT="fou" ;;
+        3) TRANSPORT="faketcp" ;;
+        *) echo "Invalid transport."; return 0 ;;
+    esac
+
+    ENCAP_PORT=""
+    if [ "$TRANSPORT" != "gre" ]; then
+        local dport def_port port_in other
+        dport="$(pair_port "$iran_ip" "$foreign_ip")"
+        def_port="$dport"
+        if [ -n "$old_port" ] && [ "$old_local" = "$LOCAL_IP" ] && [ "$old_remote" = "$REMOTE_IP" ]; then
+            def_port="$old_port"
+        fi
+        echo
+        echo "Tunnel port - must be the SAME on both servers. For these two IPs both"
+        echo "  servers derive $dport on their own, so pressing Enter on both is enough."
+        if [ "$def_port" != "$dport" ]; then
+            echo "  This tunnel currently uses $def_port; Enter keeps it."
+        fi
+        read_choice "Tunnel port [$def_port]: " port_in
+        ENCAP_PORT="${port_in:-$def_port}"
+        if ! [[ "$ENCAP_PORT" =~ ^[0-9]+$ ]] || [ "$ENCAP_PORT" -lt 1024 ] || [ "$ENCAP_PORT" -gt 65535 ]; then
+            echo "Invalid port. Use 1024-65535."
+            return 0
+        fi
+        other="$(grep -lsxF "ENCAP_PORT=\"$ENCAP_PORT\"" "$TUN_DIR"/*.conf \
+            | sed 's#.*/##; s/\.conf$//' | grep -vxF "$TUN_NAME" | head -1 || true)"
+        if [ -n "$other" ]; then
+            echo "[!] $other already uses port $ENCAP_PORT on this server."
+            echo "    Pick another port, and enter the SAME value on the other server."
+            return 0
+        fi
+        # This tunnel's own FOU receiver shows up as a listener, so only a
+        # port it does not already hold is checked.
+        if [ "$ENCAP_PORT" != "$old_port" ] && port_busy "$ENCAP_PORT"; then
+            echo "[!] Something on this server already listens on port $ENCAP_PORT:"
+            ss -Hlntup "sport = :$ENCAP_PORT" 2>/dev/null | sed 's/^/      /' || true
+            echo "    Pick another port, and enter the SAME value on the other server."
+            return 0
+        fi
+    fi
+
+    if [ "$TRANSPORT" = "faketcp" ]; then
+        install_if_missing ethtool ethtool || return 0
+        ensure_mimic || return 0
+    fi
+
     # The MTU has to fit in one packet of the link that carries the tunnel
-    # (its MTU minus 24 bytes of GRE). Above that every full-size packet has
-    # to be fragmented, so it is refused rather than accepted silently.
-    local max_mtu min_mtu=1280 def_mtu="$DEFAULT_MTU"
-    max_mtu="$(gre_max_mtu "$REMOTE_IP")"
+    # (its MTU minus what the transport adds). Above that every full-size
+    # packet has to be fragmented, so it is refused rather than accepted.
+    local max_mtu min_mtu=1280 def_mtu="$DEFAULT_MTU" ovh
+    ovh="$(transport_overhead "$TRANSPORT")"
+    max_mtu="$(tunnel_max_mtu "$REMOTE_IP" "$TRANSPORT")"
     if [ "$max_mtu" -lt "$min_mtu" ]; then min_mtu=576; fi
-    if [[ "$old_mtu" =~ ^[0-9]+$ ]] && [ "$old_mtu" -ge "$min_mtu" ] && [ "$old_mtu" -le "$max_mtu" ]; then
+    # A tuned MTU is kept, unless the transport changed: then its maximum,
+    # which both servers arrive at the same way.
+    if [ "$old_transport" = "$TRANSPORT" ] && [[ "$old_mtu" =~ ^[0-9]+$ ]] \
+       && [ "$old_mtu" -ge "$min_mtu" ] && [ "$old_mtu" -le "$max_mtu" ]; then
         def_mtu="$old_mtu"
     fi
     if [ "$def_mtu" -gt "$max_mtu" ]; then def_mtu="$max_mtu"; fi
@@ -1024,8 +1425,8 @@ create_tunnel() {
     read_choice "Tunnel MTU [$def_mtu]: " mtu_in
     MTU="${mtu_in:-$def_mtu}"
     if ! [[ "$MTU" =~ ^[0-9]+$ ]] || [ "$MTU" -lt "$min_mtu" ] || [ "$MTU" -gt "$max_mtu" ]; then
-        echo "Invalid MTU. Use $min_mtu-$max_mtu: GRE adds 24 bytes, so a bigger value"
-        echo "does not fit in one packet of the $((max_mtu + 24))-byte link underneath."
+        echo "Invalid MTU. Use $min_mtu-$max_mtu: this transport adds $ovh bytes, so a bigger"
+        echo "value does not fit in one packet of the $((max_mtu + ovh))-byte link underneath."
         return 0
     fi
 
@@ -1076,9 +1477,10 @@ create_tunnel() {
     # (and a dropped extra public IP must not leave its DNAT behind).
     if [ -n "$old_net" ]; then
         if [ "$old_net" != "$net" ] || [ "$old_local" != "$LOCAL_IP" ] \
-           || [ "$old_remote" != "$REMOTE_IP" ] || [ "$old_side" != "$SIDE" ]; then
+           || [ "$old_remote" != "$REMOTE_IP" ] || [ "$old_side" != "$SIDE" ] \
+           || [ "$old_transport" != "$TRANSPORT" ] || [ "$old_port" != "$ENCAP_PORT" ]; then
             echo
-            echo "[i] Addressing changed - rebuilding $TUN_NAME from scratch."
+            echo "[i] Addressing or transport changed - rebuilding $TUN_NAME from scratch."
             teardown_tunnel_live "$TUN_NAME" "$old_table"
         else
             remove_tagged_rules "${PF_TAG}:${TUN_NAME}:"
@@ -1104,6 +1506,11 @@ create_tunnel() {
         echo "Remote WAN  : $REMOTE_IP"
         echo "Tunnel IP   : $TUN_LOCAL_IP   peer: $TUN_PEER_IP"
         echo "Subnet      : $net/30   (the other server must show the same)"
+        if [ "$TRANSPORT" = "gre" ]; then
+            echo "Transport   : GRE   (the other server must show the same)"
+        else
+            echo "Transport   : $(transport_label "$TRANSPORT"), port $ENCAP_PORT   (same on the other server)"
+        fi
         echo "MTU         : $MTU"
         if [ "$SIDE" = "FOREIGN" ]; then
             echo "Return path : fwmark $(printf '0x%x' "$MARK"), routing table $RT_TABLE"
@@ -1112,6 +1519,10 @@ create_tunnel() {
         echo
         echo "Run the same script on the other server with the other role."
         echo "Then test:  ping -c4 $TUN_PEER_IP"
+        case "$TRANSPORT" in
+            fou) echo "If a firewall or security group sits in front: allow UDP $ENCAP_PORT on both." ;;
+            faketcp) echo "If a firewall or security group sits in front: allow TCP and UDP $ENCAP_PORT on both." ;;
+        esac
 
         # A server with tunnels in both roles is a hop in a chain.
         local rl
@@ -1139,15 +1550,16 @@ show_status() {
     if [ "$(tunnel_count)" -eq 0 ]; then
         echo "No tunnels configured."
     else
-        printf "%-10s %-8s %-16s %-16s %-14s %s\n" \
-            "Name" "Role" "Local WAN" "Remote WAN" "Tunnel IP" "Link"
+        printf "%-10s %-8s %-16s %-16s %-14s %-14s %s\n" \
+            "Name" "Role" "Local WAN" "Remote WAN" "Tunnel IP" "Transport" "Link"
         while IFS= read -r t; do
             [ -n "$t" ] || continue
             load_tunnel "$t" || continue
-            local up="DOWN"
+            local up="DOWN" trs="${TRANSPORT:-gre}"
             ip link show "$t" >/dev/null 2>&1 && up="up"
-            printf "%-10s %-8s %-16s %-16s %-14s %s\n" \
-                "$t" "$SIDE" "$LOCAL_IP" "$REMOTE_IP" "$TUN_LOCAL_IP" "$up"
+            [ "$trs" = "gre" ] || trs="$trs/$ENCAP_PORT"
+            printf "%-10s %-8s %-16s %-16s %-14s %-14s %s\n" \
+                "$t" "$SIDE" "$LOCAL_IP" "$REMOTE_IP" "$TUN_LOCAL_IP" "$trs" "$up"
         done < <(tunnel_names)
     fi
 
@@ -1245,21 +1657,56 @@ diagnose() {
 
         if ip link show "$TUN_NAME" >/dev/null 2>&1; then
             echo "$ok interface exists"
-            ip -d link show "$TUN_NAME" | grep -q "remote $REMOTE_IP" \
+            grep -q "remote $REMOTE_IP" <<< "$(ip -d link show "$TUN_NAME" 2>/dev/null || true)" \
                 && echo "$ok remote endpoint is $REMOTE_IP" \
                 || echo "$bad remote endpoint does NOT match $REMOTE_IP"
-            ip -4 -o addr show "$TUN_NAME" | grep -q "$TUN_LOCAL_IP" \
+            grep -qF "$TUN_LOCAL_IP/" <<< "$(ip -4 -o addr show "$TUN_NAME" 2>/dev/null || true)" \
                 && echo "$ok tunnel address $TUN_LOCAL_IP assigned" \
                 || echo "$bad tunnel address $TUN_LOCAL_IP missing"
         else
             echo "$bad interface $TUN_NAME does not exist"
         fi
 
+        local trd="${TRANSPORT:-gre}" wd
+        wd="$(ip route get "$REMOTE_IP" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' || true)"
+        if [ "$trd" = "gre" ]; then
+            echo "$ok transport: GRE"
+        else
+            echo "$ok transport: $(transport_label "$trd"), port $ENCAP_PORT"
+            grep -qE "encap fou encap-sport $ENCAP_PORT ?encap-dport $ENCAP_PORT( |\$)" \
+                <<< "$(ip -d link show "$TUN_NAME" 2>/dev/null || true)" \
+                && echo "$ok GRE is wrapped in UDP port $ENCAP_PORT" \
+                || echo "$bad $TUN_NAME is not wrapped in UDP $ENCAP_PORT. Restart: systemctl restart $SERVICE_NAME"
+            grep -qE "^port $ENCAP_PORT ipproto 47( |\$)" <<< "$(ip fou show 2>/dev/null || true)" \
+                && echo "$ok FOU receiver open on UDP $ENCAP_PORT" \
+                || echo "$bad no FOU receiver on UDP $ENCAP_PORT: everything arriving is dropped"
+        fi
+        if [ "$trd" = "faketcp" ]; then
+            local want_f
+            if [ "$SIDE" = "FOREIGN" ]; then want_f="local=$LOCAL_IP:$ENCAP_PORT"; else want_f="remote=$REMOTE_IP:$ENCAP_PORT"; fi
+            if ! have_cmd mimic; then
+                echo "$bad mimic is not installed. Run option 1 for $TUN_NAME again."
+            else
+                grep -qF "filter = $want_f" "$MIMIC_DIR/${wd:-none}.conf" 2>/dev/null \
+                    && echo "$ok mimic filter $want_f in $MIMIC_DIR/$wd.conf" \
+                    || echo "$bad mimic filter $want_f missing. Restart: systemctl restart $SERVICE_NAME"
+                systemctl is-active --quiet "mimic@$wd" 2>/dev/null \
+                    && echo "$ok mimic@$wd running" \
+                    || echo "$bad mimic@$wd not running. Check: journalctl -u mimic@$wd -n 30"
+            fi
+            if grep -q 'tx-checksum-ip-generic: off' <<< "$(ethtool -k "$TUN_NAME" 2>/dev/null || true)"; then
+                echo "$ok checksum offload off on $TUN_NAME"
+            else
+                echo "$bad checksum offload is on: ping works but TCP through the tunnel fails."
+                echo "       Restart: systemctl restart $SERVICE_NAME"
+            fi
+        fi
+
         local maxm livem
-        maxm="$(gre_max_mtu "$REMOTE_IP")"
+        maxm="$(tunnel_max_mtu "$REMOTE_IP" "$trd")"
         livem="$(cat "/sys/class/net/$TUN_NAME/mtu" 2>/dev/null || echo '?')"
         if [[ "${MTU:-}" =~ ^[0-9]+$ ]] && [ "$MTU" -gt "$maxm" ]; then
-            echo "$bad MTU $MTU is more than GRE over this link can carry (max $maxm)"
+            echo "$bad MTU $MTU is more than $trd over this link can carry (max $maxm)"
             echo "       Run option 1 for $TUN_NAME with MTU $maxm or lower, the same on both servers."
         else
             echo "$ok MTU ${MTU:-?} (live $livem, max $maxm) - must match the other server"
@@ -1268,10 +1715,10 @@ diagnose() {
         if [ "$SIDE" = "FOREIGN" ]; then
             local mh
             mh="$(printf '0x%x' "$MARK")"
-            ip rule show 2>/dev/null | grep -q "fwmark $mh.*lookup $RT_TABLE" \
+            grep -q "fwmark $mh.*lookup $RT_TABLE" <<< "$(ip rule show 2>/dev/null || true)" \
                 && echo "$ok fwmark $mh -> table $RT_TABLE" \
                 || echo "$bad fwmark rule MISSING -- replies will not return via this tunnel"
-            ip route show table "$RT_TABLE" 2>/dev/null | grep -q "default" \
+            grep -q "default" <<< "$(ip route show table "$RT_TABLE" 2>/dev/null || true)" \
                 && echo "$ok table $RT_TABLE has a default route" \
                 || echo "$bad table $RT_TABLE has no default route"
             ( iptables-save -t mangle 2>/dev/null || true ) | grep -q "${SYS_TAG}:${TUN_NAME}" \
@@ -1297,7 +1744,12 @@ diagnose() {
             echo "       - the other server has no tunnel for $LOCAL_IP yet"
             echo "       - the other server uses a different tunnel subnet; both"
             echo "         must use the same /30 (here: $TUN_LOCAL_IP <-> $TUN_PEER_IP)"
-            echo "       - GRE (IP protocol 47) is blocked by a provider firewall"
+            echo "       - the other server uses another transport or port (both: $trd${ENCAP_PORT:+ $ENCAP_PORT})"
+            case "$trd" in
+                gre)     echo "       - GRE (IP protocol 47) is blocked by a provider firewall" ;;
+                fou)     echo "       - UDP $ENCAP_PORT is blocked by a provider firewall" ;;
+                faketcp) echo "       - TCP $ENCAP_PORT is blocked, or mimic is not running on the other server" ;;
+            esac
             echo "       TCP test instead:  nc -zv $TUN_PEER_IP 22"
 
             # Tunnels made before v1.3 took their subnet from the local slot,
@@ -1320,8 +1772,8 @@ diagnose() {
     if [ -n "$rl" ]; then
         echo
         echo "================ Relay (chain hop) ================"
-        if ( iptables-save -t mangle 2>/dev/null || true ) | grep -- "\"${SYS_TAG}:global\"" \
-             | grep -q -- "--ctdir REPLY"; then
+        if [ "$(grep -F -- "\"${SYS_TAG}:global\"" <<< "$(iptables-save -t mangle 2>/dev/null || true)" \
+             | grep -c -- "--ctdir REPLY" || true)" -gt 0 ]; then
             echo "$ok mark restore is reply-only, so relayed packets keep their route"
         else
             echo "$bad mark restore is not reply-only: relayed connections loop back"
@@ -1330,8 +1782,8 @@ diagnose() {
         local in_tun in_remote in_ip proto port out_tun out_peer out_port sflag
         while read -r in_tun in_remote in_ip proto port out_tun out_peer out_port; do
             [ -n "${in_tun:-}" ] || continue
-            if ( iptables-save -t nat 2>/dev/null || true ) | grep -- " -i $in_tun " \
-                 | grep -- "--dport $port " | grep -q -- "--to-destination $out_peer:$out_port"; then
+            if [ "$(grep -F -- " -i $in_tun " <<< "$(iptables-save -t nat 2>/dev/null || true)" \
+                 | grep -F -- "--dport $port " | grep -cF -- "--to-destination $out_peer:$out_port" || true)" -gt 0 ]; then
                 echo "$ok $in_tun $in_ip:$port/$proto -> $out_tun $out_peer:$out_port"
             else
                 echo "$bad relay rule missing: $in_tun $in_ip:$port/$proto -> $out_tun"
@@ -1567,11 +2019,11 @@ tools_menu() {
     case "$sel" in
         1)
             local max_mtu
-            max_mtu="$(gre_max_mtu "$REMOTE_IP")"
+            max_mtu="$(tunnel_max_mtu "$REMOTE_IP" "${TRANSPORT:-gre}")"
             echo "Use the SAME value on both servers (at most $max_mtu here)."
             read_choice "New MTU: " m
             if ! [[ "$m" =~ ^[0-9]+$ ]] || [ "$m" -lt 576 ] || [ "$m" -gt "$max_mtu" ]; then
-                echo "Invalid MTU. Use 576-$max_mtu: GRE adds 24 bytes to every packet."
+                echo "Invalid MTU. Use 576-$max_mtu: this transport adds $(transport_overhead "${TRANSPORT:-gre}") bytes to every packet."
                 return 0
             fi
             ip link set "$TUN_NAME" mtu "$m"
@@ -1583,7 +2035,10 @@ tools_menu() {
             best=""
             echo
             printf "%-8s %s\n" "MTU" "Result"
-            for m in 1476 1460 1440 1420 1400 1380 1360 1320 1280; do
+            local top
+            top="$(tunnel_max_mtu "$REMOTE_IP" "${TRANSPORT:-gre}")"
+            for m in "$top" 1460 1440 1420 1400 1380 1360 1320 1280; do
+                [ "$m" -le "$top" ] || continue
                 ip link set "$TUN_NAME" mtu "$m" 2>/dev/null || continue
                 payload=$((m - 28))
                 if ping -I "$TUN_NAME" -M do -c 3 -W 1 -s "$payload" "$TUN_PEER_IP" >/dev/null 2>&1; then
@@ -1663,8 +2118,10 @@ remove_one_tunnel() {
         "$UP_SCRIPT" >/dev/null 2>&1 || true
         echo "[+] Removed $tun. $(tunnel_count) tunnel(s) still configured."
     else
-        # Last one out: the shared restore-mark rules have nothing left to serve.
+        # Last one out: the shared restore-mark rules have nothing left to serve,
+        # and neither do the FOU receivers or this script's mimic filters.
         remove_tagged_rules "${SYS_TAG}:global"
+        encap_cleanup_all
         systemctl disable --now "$SERVICE_NAME" >/dev/null 2>&1 || true
         rm -f "$SERVICE_FILE" "$UP_SCRIPT" "$DOWN_SCRIPT"
         systemctl daemon-reload
@@ -1696,6 +2153,7 @@ remove_everything() {
         ip tunnel del "$t" 2>/dev/null || ip link del "$t" 2>/dev/null || true
     done < <(tunnel_names)
 
+    encap_cleanup_all
     rm -f "$UP_SCRIPT" "$DOWN_SCRIPT" "$LEGACY_STATE"
     rm -f "$TUN_DIR"/*.conf 2>/dev/null || true
     : > "$PF_DB"
@@ -1720,9 +2178,10 @@ main_menu() {
             while IFS= read -r t; do
                 [ -n "$t" ] || continue
                 load_tunnel "$t" || continue
-                printf "  %-10s %-8s peer %-14s %s\n" \
+                printf "  %-10s %-8s peer %-14s %-4s %s\n" \
                     "$t" "$SIDE" "$TUN_PEER_IP" \
-                    "$(ip link show "$t" >/dev/null 2>&1 && echo up || echo DOWN)"
+                    "$(ip link show "$t" >/dev/null 2>&1 && echo up || echo DOWN)" \
+                    "$([ "${TRANSPORT:-gre}" = "gre" ] || echo "${TRANSPORT}:${ENCAP_PORT}")"
             done < <(tunnel_names)
             echo "------------------------------------------------"
         fi
