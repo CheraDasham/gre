@@ -1,6 +1,6 @@
 # Legendary GRE Tunnel Manager
 
-A menu-driven GRE tunnel manager for **Iran ⇄ Foreign** servers that **preserves the real client IP** end to end, lets one foreign server terminate tunnels from several Iran servers at once, and chains servers into relays (Iran → relay → foreign).
+A menu-driven GRE tunnel manager for **Iran ⇄ Foreign** servers that **preserves the real client IP** end to end, lets one foreign server terminate tunnels from several Iran servers at once, chains servers into relays (Iran → relay → foreign), and can carry the tunnel as plain GRE, inside UDP, or disguised as TCP for routes that throttle everything else.
 
 Most GRE tunnel scripts masquerade all traffic on the Iran side, so the foreign server only ever sees a single tunnel address. Anything that depends on the client IP — IP limiting, per-user connection counts, abuse tracking, geo logic — becomes useless. This script solves that.
 
@@ -36,7 +36,8 @@ client 5.6.7.8  ──►  IRAN-2  ══ GRE ══╝     sees 1.2.3.4 and 5.6
 - **Port forward manager** — add, list and remove forwards; saved to disk and restored on boot.
 - **Per-IP binding** — on a server with several public addresses, a forward can be published on exactly one of them, leaving the others free.
 - **Relay chains** — a server can be the foreign end of one tunnel and the Iran end of the next. Traffic is passed on hop by hop and the last server still sees the real client IP.
-- **MTU checked against the link** — a value bigger than GRE can carry over the server's link (link MTU − 24) is refused instead of silently causing fragmentation.
+- **MTU checked against the link** — a value bigger than the tunnel can carry over the server's link is refused instead of silently causing fragmentation.
+- **Three transports** — plain GRE, GRE inside UDP (kernel FOU), or GRE inside UDP disguised as TCP by [mimic](https://github.com/hack3ric/mimic) (eBPF, also in the kernel). All three are the same GRE device underneath, so real-IP preservation, relays and port forwards work identically; only what the packets look like on the wire changes.
 - **MTU scan and iperf3 speed test** over the tunnel.
 
 ---
@@ -46,9 +47,10 @@ client 5.6.7.8  ──►  IRAN-2  ══ GRE ══╝     sees 1.2.3.4 and 5.6
 - Two Linux servers (Debian/Ubuntu oriented), `root` access on both.
 - `iproute2`, `iptables`, `systemd` — present on any standard install.
 - The `ip_gre` kernel module (loaded automatically).
-- **GRE (IP protocol 47) must be open between the two servers.**
+- **GRE (IP protocol 47) must be open between the two servers** — for the default transport. GRE over UDP needs the tunnel's UDP port instead, GRE over fake TCP its TCP and UDP port.
+- GRE over fake TCP additionally needs Debian 12/13 or Ubuntu 24.04 on x86_64 with kernel 6.1+. The script installs mimic itself; its small kernel module is built for the running kernel, so that kernel's headers must be installable (on an old kernel the script tells you exactly what to upgrade).
 
-That last point is the single most common reason a tunnel comes up but passes no traffic. GRE is not TCP or UDP — it is its own IP protocol. If your provider has a cloud firewall or security group, you must allow protocol `47`, not a port. In an OpenStack/Horizon-style panel this is the **"Different protocol"** rule type, with protocol number `47`, on **both** servers.
+The GRE point is the single most common reason a tunnel comes up but passes no traffic. GRE is not TCP or UDP — it is its own IP protocol. If your provider has a cloud firewall or security group, you must allow protocol `47`, not a port. In an OpenStack/Horizon-style panel this is the **"Different protocol"** rule type, with protocol number `47`, on **both** servers.
 
 ---
 
@@ -79,7 +81,9 @@ Run option **`1) Add / reconfigure a tunnel`** on each server.
 | Iran public IP | *same value on both* | *same value on both* |
 | Foreign public IP | *same value on both* | *same value on both* |
 | Tunnel subnet | Enter (default) | Enter (default) |
-| MTU | Enter (`1476` on a 1500-byte link) | **same value** |
+| Transport | `1` GRE (default) | **same choice** |
+| Tunnel port (UDP/fake-TCP only) | Enter (default) | Enter (default) |
+| MTU | Enter (`1476` for GRE on a 1500-byte link) | **same value** |
 
 Both servers get the **same** pair of public IPs — only the *role* differs. The script warns you if the address you picked for this server isn't actually configured on any of its interfaces, which catches the most common typo.
 
@@ -101,7 +105,23 @@ The interface name, firewall mark and routing table never leave the server, so t
 
 The two ends of a tunnel are free to sit in different slots.
 
-### 2. Several tunnels on one server
+### 2. Choosing a transport
+
+| | Transport | On the wire | Overhead | MTU on a 1500 link |
+|---|---|---|---|---|
+| `1` | GRE | IP protocol 47 | 24 bytes | 1476 |
+| `2` | GRE over UDP | UDP port P | 32 bytes | 1468 |
+| `3` | GRE over fake TCP | TCP port P | 44 bytes | 1456 |
+
+Start with GRE: it is the lightest. Switch when a speed test through the tunnel (option `5` → `4`) is far below a plain TCP test between the same two servers' public IPs, with heavy retransmits — that means something on the route throttles GRE. If UDP is throttled as well, use fake TCP.
+
+A real case: between two servers where plain TCP measured ~390 Mbit/s, GRE managed 12–18 Mbit/s with ~15 % retransmits and GRE over UDP 8–10 Mbit/s. GRE over fake TCP reached 361 Mbit/s up and 264 Mbit/s down.
+
+The port is derived from the two IPs like the subnet, so pressing Enter on both servers gives the same value. It is kept below 32768 and reserved against use as an outgoing port. The script refuses a port another tunnel or a local service already holds.
+
+Fake TCP is handled automatically: mimic is installed and configured as `mimic@<interface>`, and checksum offload is turned off on the tunnel interface. mimic rearranges each packet before the network card fills in an offloaded checksum, which would otherwise make ping work while every TCP packet through the tunnel is dropped. The script only edits its own marked block in `/etc/mimic/<interface>.conf`; anything else in there is kept.
+
+### 3. Several tunnels on one server
 
 Run option `1` once per tunnel, on each server involved. Two common shapes:
 
@@ -124,7 +144,7 @@ That is all. A forward published on all addresses also answers on the relay's in
 
 In both shapes the servers usually end up in different slots — a server with two tunnels puts the second in slot 1, while a foreign server that already has two puts the next one in slot 2. That is fine: only the subnet has to agree, and it comes from the IP pair, not the slot.
 
-### 3. Verify
+### 4. Verify
 
 From the Iran server:
 
@@ -134,7 +154,7 @@ ping -c4 <peer tunnel IP>      # the "peer:" address from the summary
 
 Then run option **`3) Diagnose`** on both sides. It checks each tunnel's interface, endpoints, `ip_forward`, `rp_filter`, mark and routing table, and flags any leftover legacy rules.
 
-### 4. Forward ports
+### 5. Forward ports
 
 On the **Iran** server, option **`4) Port forward manager`** → **`1) Add port forward`**.
 
@@ -215,6 +235,8 @@ Actions that work on a single tunnel (port forwards, MTU tools, removing one) as
 |---|---|
 | `/etc/legendary-gre/tunnels/legend<N>.conf` | One file per tunnel |
 | `/etc/legendary-gre/portforwards.db` | Persistent port forwards, one tunnel per row |
+| `/etc/legendary-gre/fou.ports` | FOU receivers this script opened (UDP / fake-TCP transports) |
+| `/etc/mimic/<interface>.conf` | Fake-TCP only: the script's marked block of mimic filters; other lines are left alone |
 | `/usr/local/sbin/legendary-gre-up.sh` | Applies everything; idempotent |
 | `/usr/local/sbin/legendary-gre-down.sh` | Teardown |
 | `/etc/systemd/system/legendary-gre.service` | Re-applies on boot |
@@ -274,6 +296,15 @@ Before v1.4 a relay did not pass on traffic arriving through a tunnel — it is 
 **MTU above 1476.**
 GRE adds 24 bytes, so over a normal 1500-byte link the tunnel can carry at most `1476`. Earlier versions accepted bigger values; v1.4 refuses them, caps an existing one at boot with a warning, and Diagnose marks it `[FAIL]`. Reconfigure the tunnel (option `1`) and press Enter at the MTU prompt, on both servers.
 
+**The tunnel works but is very slow, with thousands of retransmits.**
+Compare with plain TCP between the same two public IPs (`iperf3 -s` on one, `iperf3 -c <its public IP> -P 4` on the other). If plain TCP is many times faster, the route throttles GRE: reconfigure both servers with transport `2`, or `3` if UDP is throttled too.
+
+**Fake TCP: ping goes through, TCP does not.**
+Checksum offload is still on for the tunnel interface. The script turns it off on every start; Diagnose shows `checksum offload is on` if something switched it back. `systemctl restart legendary-gre` fixes it.
+
+**Fake TCP: "Headers for the running kernel are not available any more".**
+The running kernel is older than the one in the package mirror, so mimic's module cannot be built for it. Install the current kernel with its headers (the script prints the exact command), reboot, and run option `1` again.
+
 **A port is forwarded on an address it should not be.**
 The forward was added with `0) all of them`. Remove that entry by its number and re-add it, picking the single address you want.
 
@@ -305,6 +336,8 @@ sudo ./legendary-gre.sh
 5. برای فوروارد پورت، گزینه‌ی `4` **فقط روی سرور ایران**.
 6. سوال MTU رو روی هر دو سرور با Enter رد کن تا عدد یکسانی داشته باشن (روی لینک ۱۵۰۰ بایتی `1476`). بیشتر از این قابل حمل نیست و اسکریپت قبولش نمی‌کنه.
 
+**نوع انتقال (Transport):** اگه تست سرعت از توی تانل (گزینه‌ی `5` و بعد `4`) خیلی کمتر از TCP معمولی بین IP عمومی همون دو سرور بود و retransmit خیلی بالا داشت، یعنی روی مسیر GRE محدود شده. اون‌وقت روی هر دو سرور گزینه‌ی `1` رو بزن و نوع انتقال رو `2` (GRE داخل UDP) یا اگه UDP هم محدوده `3` (GRE با ظاهر TCP) انتخاب کن. پورت هم مثل رنج از روی دو تا IP ساخته می‌شه، پس روی هر دو سرور Enter بزن. برای نوع `3` اسکریپت خودش mimic رو نصب می‌کنه و checksum offload رو خاموش می‌کنه. فایروال هم باید TCP و UDP همون پورت رو باز بذاره.
+
 **زنجیره (ایران ← رله ← خارج):** یه سرور می‌تونه هم‌زمان سمت خارجِ یه تانل و سمت ایرانِ تانل بعدی باشه. روی سرور ایران پورت رو به رله فوروارد کن (مثلاً `443` به `3344`)، روی رله هم روی تانل خروجی همون پورت رو (`3344` به `3344`) روی «همه‌ی IPها» فوروارد کن. همین. ترافیکی که از تانل ورودی می‌رسه خودکار به هاپ بعد می‌ره و سرور آخر IP واقعی کاربر رو می‌بینه. گزینه‌ی `2` روی رله بخش «Relay (chain hop)» رو نشون می‌ده.
 
 **اگه سرور ایران چند تا IP عمومی داره،** موقع اضافه کردن فوروارد ازت می‌پرسه روی کدوم IP اعمال بشه. مثلاً `1` رو بزنی فقط روی `164.37.106.218` رول ساخته می‌شه و `164.37.106.219` دست‌نخورده می‌مونه. `0` یعنی روی همه‌ی IPها. چون یه پورت می‌تونه روی دو تا IP جدا باشه، حذف فورواردها با **شماره‌ی ردیف** انجام می‌شه نه با شماره‌ی پورت.
@@ -318,6 +351,15 @@ sudo ./legendary-gre.sh
 ---
 
 ## Changelog
+
+**v1.5.0**
+- Transport choice per tunnel: GRE, GRE over UDP (FOU), or GRE over fake TCP (FOU + mimic). It is still one kernel GRE device, so real-IP preservation, relays and port forwards behave the same on all three. The port is derived from the IP pair like the subnet.
+- Fake TCP is set up completely: mimic is installed (Debian 12/13, Ubuntu 24.04) and run as `mimic@<interface>` with only the script's own block in its config, checksum offload is turned off on the tunnel (otherwise TCP through it fails while ping works), and the port is reserved against use as an outgoing port.
+- MTU limits, the MTU tools and Diagnose follow the transport's overhead. Diagnose checks the encapsulation, the FOU receiver, mimic's filter and service, and the checksum setting. Status and the menu show each tunnel's transport.
+- Re-running only recreates a tunnel when its endpoints or encapsulation actually changed. Upgrading from v1.4 leaves existing GRE tunnels untouched.
+- Diagnose no longer reports working tunnels as broken because of a pipe closing early (`cmd | grep -q` under pipefail).
+- A transport change resets the MTU prompt to the new transport's maximum instead of offering the old value.
+
 
 **v1.4.0**
 - Relay chains (Iran → relay → foreign) now work. A relay never passed on traffic arriving through a tunnel: it is addressed to the relay's tunnel IP, and port forwards only matched its public IPs, so it was delivered to the relay itself and refused. Forwards published on all addresses now also answer on every incoming tunnel.
